@@ -517,10 +517,7 @@ jobject NewDirent(JNIEnv* env, const struct dirent* e) {
 
 }  // namespace
 
-extern "C" JNIEXPORT jobject JNICALL
-Java_com_google_devtools_build_lib_unix_NativePosixFiles_readdir(JNIEnv* env,
-                                                                 jclass clazz,
-                                                                 jstring path) {
+static jobject ReaddirCommon(JNIEnv* env, jstring path, bool allow_not_found) {
   JStringLatin1Holder path_chars(env, path);
   if (env->ExceptionOccurred()) {
     return nullptr;
@@ -528,9 +525,11 @@ Java_com_google_devtools_build_lib_unix_NativePosixFiles_readdir(JNIEnv* env,
   DIR *dirh;
   RESTARTABLE_PTR(opendir(path_chars), dirh);
   if (dirh == nullptr) {
-    POST_EXCEPTION_FROM_ERRNO(env, errno, path_chars);
-  }
-  if (dirh == nullptr) {
+    int saved_errno = errno;
+    if (!allow_not_found ||
+        (saved_errno != ENOENT && saved_errno != ENOTDIR)) {
+      POST_EXCEPTION_FROM_ERRNO(env, saved_errno, path_chars);
+    }
     return nullptr;
   }
 
@@ -582,6 +581,19 @@ Java_com_google_devtools_build_lib_unix_NativePosixFiles_readdir(JNIEnv* env,
   }
 
   return dirent_array;
+}
+
+extern "C" JNIEXPORT jobject JNICALL
+Java_com_google_devtools_build_lib_unix_NativePosixFiles_readdir(JNIEnv* env,
+                                                                 jclass clazz,
+                                                                 jstring path) {
+  return ReaddirCommon(env, path, /*allow_not_found=*/false);
+}
+
+extern "C" JNIEXPORT jobject JNICALL
+Java_com_google_devtools_build_lib_unix_NativePosixFiles_readdirIfFound(
+    JNIEnv* env, jclass clazz, jstring path) {
+  return ReaddirCommon(env, path, /*allow_not_found=*/true);
 }
 
 extern "C" JNIEXPORT void JNICALL

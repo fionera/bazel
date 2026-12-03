@@ -164,6 +164,13 @@ final class NativePosixFiles {
    */
   static native Dirent[] readdir(String path) throws NativePosixFilesException;
 
+  /**
+   * Like {@link #readdir}, but returns {@code null} if {@code opendir(3)} fails with {@code ENOENT}
+   * or {@code ENOTDIR} instead of throwing.
+   */
+  @Nullable
+  static native Dirent[] readdirIfFound(String path) throws NativePosixFilesException;
+
   /** A directory entry and its corresponding type, as returned by readdir(). */
   record Dirent(String name, Type type) {
     /** The type of the directory entry. */

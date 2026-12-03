@@ -175,6 +175,12 @@ public abstract class PathTransformingDelegateFileSystem extends FileSystem {
   }
 
   @Override
+  @Nullable
+  public Collection<String> getDirectoryEntriesIfFound(PathFragment path) throws IOException {
+    return delegateFs.getDirectoryEntriesIfFound(toDelegatePath(path));
+  }
+
+  @Override
   public boolean isReadable(PathFragment path) throws IOException {
     return delegateFs.isReadable(toDelegatePath(path));
   }

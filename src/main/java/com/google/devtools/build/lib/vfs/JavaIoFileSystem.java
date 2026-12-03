@@ -103,6 +103,26 @@ public class JavaIoFileSystem extends DiskBackedFileSystem {
   }
 
   @Override
+  @Nullable
+  public Collection<String> getDirectoryEntriesIfFound(PathFragment path) throws IOException {
+    File file = getIoFile(path);
+    String[] entries;
+    long startTime = Profiler.instance().nanoTimeMaybe();
+    try {
+      entries = file.list();
+      if (entries == null) {
+        if (!file.exists() || !file.isDirectory()) {
+          return null;
+        }
+        throw new FileAccessException(path + ERR_PERMISSION_DENIED);
+      }
+    } finally {
+      Profiler.instance().logSimpleTask(startTime, ProfilerTask.VFS_DIR, file.getPath());
+    }
+    return Lists.transform(Arrays.asList(entries), StringEncoding::platformToInternal);
+  }
+
+  @Override
   public boolean isReadable(PathFragment path) throws IOException {
     File file = getIoFile(path);
     long startTime = Profiler.instance().nanoTimeMaybe();

@@ -69,6 +69,26 @@ public class UnixFileSystem extends DiskBackedFileSystem {
 
   @Override
   @Nullable
+  public Collection<String> getDirectoryEntriesIfFound(PathFragment path) throws IOException {
+    String name = path.getPathString();
+    long startTime = Profiler.instance().nanoTimeMaybe();
+    try {
+      NativePosixFiles.Dirent[] dirents = run(() -> NativePosixFiles.readdirIfFound(name));
+      if (dirents == null) {
+        return null;
+      }
+      ImmutableList.Builder<String> builder = ImmutableList.builderWithExpectedSize(dirents.length);
+      for (NativePosixFiles.Dirent dirent : dirents) {
+        builder.add(dirent.name());
+      }
+      return builder.build();
+    } finally {
+      Profiler.instance().logSimpleTask(startTime, ProfilerTask.VFS_DIR, name);
+    }
+  }
+
+  @Override
+  @Nullable
   public PathFragment resolveOneLink(PathFragment path) throws IOException {
     // Beware, this seemingly simple code belies the complex specification of
     // FileSystem.resolveOneLink().

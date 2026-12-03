@@ -659,6 +659,22 @@ public abstract class FileSystem {
    */
   public abstract Collection<String> getDirectoryEntries(PathFragment path) throws IOException;
 
+  /**
+   * Like {@link #getDirectoryEntries}, but returns {@code null} if {@code path} does not exist or
+   * is not a directory (corresponding to {@code ENOENT} or {@code ENOTDIR} in Unix's opendir(3)
+   * function) instead of throwing. Note that this default implementation does <i>not</i> catch
+   * {@code ENOTDIR} exceptions. Filesystem implementations that can catch such errors without
+   * throwing should override this method.
+   */
+  @Nullable
+  public Collection<String> getDirectoryEntriesIfFound(PathFragment path) throws IOException {
+    try {
+      return getDirectoryEntries(path);
+    } catch (FileNotFoundException e) {
+      return null;
+    }
+  }
+
   protected static Dirent.Type direntFromStat(@Nullable FileStatus stat) {
     if (stat == null) {
       return Dirent.Type.UNKNOWN;
