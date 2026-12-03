@@ -34,7 +34,6 @@ import com.google.devtools.build.lib.actions.Action;
 import com.google.devtools.build.lib.actions.ActionAnalysisMetadata;
 import com.google.devtools.build.lib.actions.ActionLookupData;
 import com.google.devtools.build.lib.actions.ActionLookupKey;
-import com.google.devtools.build.lib.actions.ActionLookupValue;
 import com.google.devtools.build.lib.actions.ActionTemplate;
 import com.google.devtools.build.lib.actions.Artifact;
 import com.google.devtools.build.lib.actions.Artifact.DerivedArtifact;
@@ -1193,9 +1192,7 @@ public final class RemoteRewoundActionSynchronizerTest {
   private void mockActions(
       ActionLookupKey owner, ImmutableList<? extends ActionAnalysisMetadata> actions)
       throws InterruptedException {
-    ActionLookupValue ownerValue = mock(ActionLookupValue.class);
-    when(ownerValue.getActions()).thenReturn(ImmutableList.<ActionAnalysisMetadata>copyOf(actions));
-    when(graph.getValue(owner)).thenReturn(ownerValue);
+    when(graph.getValue(owner)).thenReturn(new BasicActionLookupValue(ImmutableList.copyOf(actions)));
   }
 
   /**

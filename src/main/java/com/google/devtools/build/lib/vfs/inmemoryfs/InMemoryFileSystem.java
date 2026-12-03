@@ -667,19 +667,23 @@ public class InMemoryFileSystem extends FileSystem {
 
   @Override
   @Nullable
-  public synchronized Collection<String> getDirectoryEntriesIfFound(PathFragment path)
-      throws IOException {
-    return switch (getDirectoryErrno(path)) {
-      case InMemoryContentInfo inode -> {
-        InMemoryDirectoryInfo dirInfo = inode.asDirectory();
-        if (!dirInfo.isReadable()) {
-          throw Errno.EACCES.exception(path);
+  public Collection<String> getDirectoryEntriesIfFound(PathFragment path) throws IOException {
+    lock.readLock().lock();
+    try {
+      return switch (getDirectoryErrnoLocked(path)) {
+        case InMemoryContentInfo inode -> {
+          InMemoryDirectoryInfo dirInfo = inode.asDirectory();
+          if (!dirInfo.isReadable()) {
+            throw Errno.EACCES.exception(path);
+          }
+          yield new ArrayList<>(dirInfo.getAllChildren());
         }
-        yield new ArrayList<>(dirInfo.getAllChildren());
-      }
-      case Errno.ENOENT, Errno.ENOTDIR -> null;
-      case Errno error -> throw error.exception(path);
-    };
+        case Errno.ENOENT, Errno.ENOTDIR -> null;
+        case Errno error -> throw error.exception(path);
+      };
+    } finally {
+      lock.readLock().unlock();
+    }
   }
 
   @Override

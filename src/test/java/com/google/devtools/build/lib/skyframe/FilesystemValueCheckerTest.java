@@ -3509,6 +3509,110 @@ public final class FilesystemValueCheckerTest {
 
   @Test
   @SuppressWarnings("unchecked")
+  public void getDirtyActionValues_withIndexedInMemoryGraph_workspaceStatusUsesExecutionKeyOnly()
+      throws Exception {
+    Path outputDir = fs.getPath("/bin");
+    outputDir.createDirectory();
+    ArtifactRoot derivedRoot = ArtifactRoot.asDerivedRoot(fs.getPath("/"), RootType.OUTPUT, "bin");
+    Artifact.DerivedArtifact stableArtifact =
+        Artifact.DerivedArtifact.create(
+            derivedRoot,
+            PathFragment.create("bin/stable-status.txt"),
+            WorkspaceStatusValue.BUILD_INFO_KEY);
+    stableArtifact.setGeneratingActionKey(WorkspaceStatusValue.STABLE_ACTION_LOOKUP_DATA);
+    Artifact.DerivedArtifact volatileArtifact =
+        Artifact.DerivedArtifact.create(
+            derivedRoot,
+            PathFragment.create("bin/volatile-status.txt"),
+            WorkspaceStatusValue.BUILD_INFO_KEY);
+    volatileArtifact.setGeneratingActionKey(WorkspaceStatusValue.VOLATILE_ACTION_LOOKUP_DATA);
+    writeFile(stableArtifact.getPath(), "STABLE_KEY v1\n");
+    writeFile(volatileArtifact.getPath(), "BUILD_TIMESTAMP 1\n");
+
+    FileArtifactValue stableMetadata = createMetadataFromFileSystem(stableArtifact);
+    FileArtifactValue volatileMetadata = createMetadataFromFileSystem(volatileArtifact);
+
+    ActionExecutionValue fullValue =
+        ActionExecutionValue.create(
+            ImmutableMap.of(stableArtifact, stableMetadata, volatileArtifact, volatileMetadata),
+            /* treeArtifactData= */ ImmutableMap.of(),
+            /* richArtifactData= */ null,
+            NestedSetBuilder.emptySet(Order.STABLE_ORDER));
+    ActionExecutionValue stableProjection =
+        ActionExecutionValue.create(
+            ImmutableMap.of(stableArtifact, stableMetadata),
+            /* treeArtifactData= */ ImmutableMap.of(),
+            /* richArtifactData= */ null,
+            NestedSetBuilder.emptySet(Order.STABLE_ORDER));
+    ActionExecutionValue volatileProjection =
+        ActionExecutionValue.create(
+            ImmutableMap.of(volatileArtifact, volatileMetadata),
+            /* treeArtifactData= */ ImmutableMap.of(),
+            /* richArtifactData= */ null,
+            NestedSetBuilder.emptySet(Order.STABLE_ORDER));
+
+    InMemoryGraph graph =
+        spy(
+            InMemoryGraph.create(
+                /* usePooledInterning= */ false, ImmutableSet.of(SkyFunctions.ACTION_EXECUTION)));
+
+    graph.createIfAbsentBatch(
+        null,
+        Reason.OTHER,
+        ImmutableList.of(
+            WorkspaceStatusValue.EXECUTION_KEY,
+            WorkspaceStatusValue.STABLE_ACTION_LOOKUP_DATA,
+            WorkspaceStatusValue.VOLATILE_ACTION_LOOKUP_DATA));
+    setDoneValue(graph, WorkspaceStatusValue.EXECUTION_KEY, fullValue);
+    setDoneValue(graph, WorkspaceStatusValue.STABLE_ACTION_LOOKUP_DATA, stableProjection);
+    setDoneValue(graph, WorkspaceStatusValue.VOLATILE_ACTION_LOOKUP_DATA, volatileProjection);
+
+    FilesystemValueChecker checker =
+        new FilesystemValueChecker(
+            /* tsgm= */ null,
+            SyscallCache.NO_CACHE,
+            XattrProviderOverrider.NO_OVERRIDE,
+            FSVC_THREADS_FOR_TEST);
+
+    assertThat(
+            checker.getDirtyActionValues(
+                graph,
+                batchStat.getBatchStat(fs),
+                ModifiedFileSet.EVERYTHING_MODIFIED,
+                OutputChecker.TRUST_LOCAL_ONLY,
+                (ignored, ignored2) -> {}))
+        .isEmpty();
+
+    // Externally modifying volatile-status.txt dirties only EXECUTION_KEY, not projection keys.
+    writeFile(volatileArtifact.getPath(), "BUILD_TIMESTAMP 2\n");
+    assertThat(
+            checker.getDirtyActionValues(
+                graph,
+                batchStat.getBatchStat(fs),
+                ModifiedFileSet.EVERYTHING_MODIFIED,
+                OutputChecker.TRUST_LOCAL_ONLY,
+                (ignored, ignored2) -> {}))
+        .containsExactly(WorkspaceStatusValue.EXECUTION_KEY);
+
+    // Restoring volatile-status.txt and modifying stable-status.txt also dirties only
+    // EXECUTION_KEY.
+    writeFile(volatileArtifact.getPath(), "BUILD_TIMESTAMP 1\n");
+    writeFile(stableArtifact.getPath(), "STABLE_KEY v2\n");
+    assertThat(
+            checker.getDirtyActionValues(
+                graph,
+                batchStat.getBatchStat(fs),
+                ModifiedFileSet.EVERYTHING_MODIFIED,
+                OutputChecker.TRUST_LOCAL_ONLY,
+                (ignored, ignored2) -> {}))
+        .containsExactly(WorkspaceStatusValue.EXECUTION_KEY);
+
+    verify(graph, never()).getValues();
+    verify(graph, never()).parallelForEach(any(Consumer.class));
+  }
+
+  @Test
+  @SuppressWarnings("unchecked")
   public void getDirtyKeys_withIndexedInMemoryGraph_avoidsGetValues() throws Exception {
     RootedPath cleanPath =
         RootedPath.toRootedPath(Root.fromPath(pkgRoot), PathFragment.create("clean_file"));

@@ -496,10 +496,23 @@ public class FilesystemValueChecker {
     }
     inMemoryGraph.parallelForEach(
         SkyFunctions.ACTION_EXECUTION,
-        entry ->
+        entry -> {
+          if (ACTION_FILTER.apply(entry.getKey())) {
             shards
                 .get(ThreadLocalRandom.current().nextInt(numShards))
-                .add(Maps.immutableEntry(entry.getKey(), (ActionExecutionValue) entry.toValue())));
+                .add(Maps.immutableEntry(entry.getKey(), (ActionExecutionValue) entry.toValue()));
+          }
+        });
+    InMemoryNodeEntry workspaceStatusEntry =
+        inMemoryGraph.getIfPresent(WorkspaceStatusValue.EXECUTION_KEY);
+    if (workspaceStatusEntry != null) {
+      shards
+          .get(0)
+          .add(
+              Maps.immutableEntry(
+                  workspaceStatusEntry.getKey(),
+                  (ActionExecutionValue) workspaceStatusEntry.toValue()));
+    }
     shards.removeIf(List::isEmpty);
     return shards;
   }
