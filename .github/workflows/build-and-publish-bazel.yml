@@ -79,9 +79,14 @@ jobs:
       - name: Test module, toolchain, server, repository cache, query, and Skycache regressions
         run: |
           set -euo pipefail
-          if [[ -z "${BUILDBUDDY_API_KEY}" ]]; then
-            echo 'Missing the BUILDBUDDY_API_KEY Actions secret.' >&2
-            exit 1
+          cache_flags=()
+          if [[ -n "${BUILDBUDDY_API_KEY}" ]]; then
+            cache_flags=(
+              --config=buildbuddy-cache
+              "--remote_header=x-buildbuddy-api-key=${BUILDBUDDY_API_KEY}"
+            )
+          else
+            echo 'BUILDBUDDY_API_KEY is unset; running without BuildBuddy remote cache.' >&2
           fi
           targets=(
             //src/test/java/com/google/devtools/build/lib/bazel/bzlmod:BzlmodTests
@@ -106,8 +111,7 @@ jobs:
           printf -- '- `%s`\n' "${targets[@]}" >> "${GITHUB_STEP_SUMMARY}"
           "${RUNNER_TEMP}/bazelisk" \
             --batch --nohome_rc --nosystem_rc --host_jvm_args=-Xmx4g \
-            test --config=buildbuddy-cache \
-            "--remote_header=x-buildbuddy-api-key=${BUILDBUDDY_API_KEY}" \
+            test ${cache_flags[@]+"${cache_flags[@]}"} \
             --jobs=2 --local_test_jobs=1 \
             --local_resources=cpu=2 --local_resources=memory=8192 \
             --worker_max_instances=1 \
@@ -130,7 +134,7 @@ jobs:
     name: Build ${{ matrix.artifact_os }}-${{ matrix.artifact_arch }}
     needs: prepare
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 180
+    timeout-minutes: 240
     container:
       image: ${{ matrix.container }}
     strategy:
@@ -225,13 +229,17 @@ jobs:
         if: runner.os != 'Windows'
         run: |
           set -euo pipefail
-          if [[ -z "${BUILDBUDDY_API_KEY}" ]]; then
-            echo 'Missing the BUILDBUDDY_API_KEY Actions secret.' >&2
-            exit 1
+          cache_flags=()
+          if [[ -n "${BUILDBUDDY_API_KEY}" ]]; then
+            cache_flags=(
+              --config=buildbuddy-cache
+              "--remote_header=x-buildbuddy-api-key=${BUILDBUDDY_API_KEY}"
+            )
+          else
+            echo 'BUILDBUDDY_API_KEY is unset; running without BuildBuddy remote cache.' >&2
           fi
           ./bazelisk --batch --nohome_rc --nosystem_rc build \
-            --config=buildbuddy-cache \
-            "--remote_header=x-buildbuddy-api-key=${BUILDBUDDY_API_KEY}" \
+            ${cache_flags[@]+"${cache_flags[@]}"} \
             --verbose_failures \
             --compilation_mode=opt \
             --jobs=2 \
@@ -244,14 +252,21 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          if (!$env:BUILDBUDDY_API_KEY) { throw 'Missing the BUILDBUDDY_API_KEY Actions secret.' }
+          $cacheFlags = @()
+          if ($env:BUILDBUDDY_API_KEY) {
+            $cacheFlags += @(
+              '--config=buildbuddy-cache',
+              '--remote_download_all',
+              "--remote_header=x-buildbuddy-api-key=$env:BUILDBUDDY_API_KEY"
+            )
+          } else {
+            Write-Warning 'BUILDBUDDY_API_KEY is unset; building without BuildBuddy remote cache.'
+          }
           $config = @()
           if ($env:ARTIFACT_ARCH -eq 'arm64') { $config += '--config=windows_arm64' }
           ./bazelisk.exe --output_user_root=C:/b --batch --nohome_rc --nosystem_rc build `
             "--extra_toolchains=@local_config_cc_toolchains//:cc-toolchain-x64_windows,@local_config_cc_toolchains//:cc-toolchain-arm64_windows" `
-            --config=buildbuddy-cache `
-            --remote_download_all `
-            "--remote_header=x-buildbuddy-api-key=$env:BUILDBUDDY_API_KEY" `
+            @cacheFlags `
             --verbose_failures --compilation_mode=opt --jobs=2 --stamp `
             "--embed_label=$env:RELEASE_TAG" @config //src:bazel.exe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
