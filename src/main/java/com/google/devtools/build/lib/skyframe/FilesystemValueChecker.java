@@ -103,6 +103,25 @@ public class FilesystemValueChecker {
 
   private static final GoogleLogger logger = GoogleLogger.forEnclosingClass();
 
+  /**
+   * Classification of an ancestor directory along a symlink's recorded canonical target path,
+   * cached across threads for the duration of a single {@link #getDirtyActionValues} pass.
+   */
+  private enum AncestorDirState {
+    /** The directory exists, is not a symlink, and all its ancestors are canonical directories. */
+    CANONICAL_DIR,
+    /**
+     * The directory (or one of its ancestors) does not exist, and all existing ancestors above the
+     * first missing component are canonical directories.
+     */
+    MISSING_UNDER_CANONICAL_ANCESTOR,
+    /**
+     * The directory or an ancestor is a symlink, non-directory, non-canonical case/normalization
+     * spelling, or could not be statted.
+     */
+    INVALID,
+  }
+
   private static final Predicate<SkyKey> ACTION_FILTER =
       skyKey -> {
         SkyFunctionName functionName = skyKey.functionName();
@@ -415,8 +434,13 @@ public class FilesystemValueChecker {
               }
             });
 
+    OutputChecker batchOutputChecker = outputChecker.forBatchCheck();
+    if (batchOutputChecker == null) {
+      batchOutputChecker = outputChecker;
+    }
     ConcurrentHashMap<ParentDirectoryKey, ImmutableSet<String>> directoryEntriesCache =
         new ConcurrentHashMap<>();
+    ConcurrentHashMap<Path, AncestorDirState> canonicalDirCache = new ConcurrentHashMap<>();
 
     boolean interrupted;
     try (SilentCloseable c = Profiler.instance().profile("getDirtyActionValues/statFiles")) {
@@ -428,18 +452,20 @@ public class FilesystemValueChecker {
                     shard,
                     knownModifiedOutputFiles,
                     sortedKnownModifiedOutputFiles,
-                    outputChecker,
+                    batchOutputChecker,
                     modifiedOutputsReceiver,
-                    directoryEntriesCache)
+                    directoryEntriesCache,
+                    canonicalDirCache)
                 : batchStatJob(
                     dirtyKeys,
                     shard,
                     batchStatter,
                     knownModifiedOutputFiles,
                     sortedKnownModifiedOutputFiles,
-                    outputChecker,
+                    batchOutputChecker,
                     modifiedOutputsReceiver,
-                    directoryEntriesCache);
+                    directoryEntriesCache,
+                    canonicalDirCache);
         executor.execute(job);
       }
 
@@ -494,7 +520,8 @@ public class FilesystemValueChecker {
       Supplier<NavigableSet<PathFragment>> sortedKnownModifiedOutputFiles,
       OutputChecker outputChecker,
       ModifiedOutputsReceiver modifiedOutputsReceiver,
-      ConcurrentHashMap<ParentDirectoryKey, ImmutableSet<String>> directoryEntriesCache) {
+      ConcurrentHashMap<ParentDirectoryKey, ImmutableSet<String>> directoryEntriesCache,
+      ConcurrentHashMap<Path, AncestorDirState> canonicalDirCache) {
     return () -> {
       Map<Artifact, Map.Entry<SkyKey, ActionExecutionValue>> fileToKeyAndValue = new HashMap<>();
       Map<Artifact, Map.Entry<SkyKey, ActionExecutionValue>> treeArtifactsToKeyAndValue =
@@ -548,7 +575,8 @@ public class FilesystemValueChecker {
                 sortedKnownModifiedOutputFiles,
                 outputChecker,
                 modifiedOutputsReceiver,
-                directoryEntriesCache)
+                directoryEntriesCache,
+                canonicalDirCache)
             .run();
         return;
       } catch (InterruptedException e) {
@@ -628,7 +656,8 @@ public class FilesystemValueChecker {
       Supplier<NavigableSet<PathFragment>> sortedKnownModifiedOutputFiles,
       OutputChecker outputChecker,
       ModifiedOutputsReceiver modifiedOutputsReceiver,
-      ConcurrentHashMap<ParentDirectoryKey, ImmutableSet<String>> directoryEntriesCache) {
+      ConcurrentHashMap<ParentDirectoryKey, ImmutableSet<String>> directoryEntriesCache,
+      ConcurrentHashMap<Path, AncestorDirState> canonicalDirCache) {
     return new Runnable() {
       @Override
       public void run() {
@@ -642,7 +671,8 @@ public class FilesystemValueChecker {
                     sortedKnownModifiedOutputFiles,
                     outputChecker,
                     modifiedOutputsReceiver,
-                    directoryEntriesCache)) {
+                    directoryEntriesCache,
+                    canonicalDirCache)) {
               dirtyKeys.add(keyAndValue.getKey());
             }
           }
@@ -869,7 +899,8 @@ public class FilesystemValueChecker {
       OutputChecker outputChecker,
       Map.Entry<? extends Artifact, FileArtifactValue> entry,
       ModifiedOutputsReceiver modifiedOutputsReceiver,
-      ConcurrentHashMap<ParentDirectoryKey, ImmutableSet<String>> directoryEntriesCache) {
+      ConcurrentHashMap<ParentDirectoryKey, ImmutableSet<String>> directoryEntriesCache,
+      ConcurrentHashMap<Path, AncestorDirState> canonicalDirCache) {
     Artifact file = entry.getKey();
     FileArtifactValue lastKnownData = entry.getValue();
     if (file.isRunfilesTree() || !shouldCheckFile(knownModifiedOutputFiles, file)) {
@@ -885,6 +916,15 @@ public class FilesystemValueChecker {
       return false;
     }
     try {
+      if (!file.isSymlink() && lastKnownData.getResolvedPath() != null) {
+        Boolean fastPathDirty =
+            tryCheckSymlinkWithResolvedPath(
+                file, lastKnownData, outputChecker, modifiedOutputsReceiver, canonicalDirCache);
+        if (fastPathDirty != null) {
+          return fastPathDirty;
+        }
+      }
+
       FileArtifactValue fileMetadata =
           ActionOutputMetadataStore.fileArtifactValueFromArtifact(
               file, null, xattrProviderOverrider.getXattrProvider(syscallCache), tsgm);
@@ -924,6 +964,159 @@ public class FilesystemValueChecker {
       // This is an unexpected failure getting a digest or symlink target.
       modifiedOutputsReceiver.reportModifiedOutputFile(/* maybeModifiedTime= */ -1, file);
       return true;
+    }
+  }
+
+  /**
+   * Fast path for checking an artifact previously recorded as a symlink pointing directly to an
+   * absolute canonical {@code resolvedPath}.
+   *
+   * <p>Avoids repeated ancestor {@code lstat}/{@code readlink} walks and {@link
+   * FileNotFoundException} throws for intact local and dangling remote symlinks by verifying the
+   * exact raw symlink target once and reusing cached canonical-ancestor states across the pass.
+   *
+   * @return {@link Boolean#TRUE} if dirty, {@link Boolean#FALSE} if clean, or {@code null} to fall
+   *     back to the general {@link ActionOutputMetadataStore#fileArtifactValueFromArtifact} path.
+   */
+  @Nullable
+  private Boolean tryCheckSymlinkWithResolvedPath(
+      Artifact file,
+      FileArtifactValue lastKnownData,
+      OutputChecker outputChecker,
+      ModifiedOutputsReceiver modifiedOutputsReceiver,
+      ConcurrentHashMap<Path, AncestorDirState> canonicalDirCache)
+      throws IOException {
+    PathFragment resolvedPath = lastKnownData.getResolvedPath();
+    Path path = file.getPath();
+    if (resolvedPath == null
+        || !resolvedPath.isAbsolute()
+        || resolvedPath.containsUplevelReferences()
+        || resolvedPath.equals(path.asFragment())) {
+      return null;
+    }
+    FileSystem fs = path.getFileSystem();
+    Path targetPath = fs.getPath(resolvedPath);
+    Path targetParent = targetPath.getParentDirectory();
+    if (targetParent == null) {
+      return null;
+    }
+    try {
+      if (!fs.hasExactSymlinkTarget(path.asFragment(), resolvedPath)) {
+        return null;
+      }
+    } catch (IOException e) {
+      return null;
+    }
+
+    AncestorDirState parentState = getCanonicalDirState(targetParent, canonicalDirCache);
+    if (parentState == AncestorDirState.INVALID) {
+      return null;
+    }
+    if (parentState == AncestorDirState.MISSING_UNDER_CANONICAL_ANCESTOR) {
+      return checkMissingSymlinkTarget(file, lastKnownData, outputChecker, modifiedOutputsReceiver);
+    }
+
+    FileStatus realStat;
+    try {
+      realStat = targetPath.statIfFound(Symlinks.NOFOLLOW);
+    } catch (IOException e) {
+      return null;
+    }
+    if (realStat == null) {
+      return checkMissingSymlinkTarget(file, lastKnownData, outputChecker, modifiedOutputsReceiver);
+    }
+    if (realStat.isSymbolicLink() || fs.mayBeCaseOrNormalizationInsensitive()) {
+      return null;
+    }
+
+    FileArtifactValue fileMetadata =
+        ActionOutputMetadataStore.fileArtifactValueFromResolvedTarget(
+            targetPath, realStat, xattrProviderOverrider.getXattrProvider(syscallCache), tsgm);
+    if (fileMetadata.getType() == FileStateType.NONEXISTENT) {
+      return null;
+    }
+    if (fileMetadata.couldBeModifiedSince(lastKnownData)) {
+      modifiedOutputsReceiver.reportModifiedOutputFile(realStat.getLastModifiedTimeNanos(), file);
+      return Boolean.TRUE;
+    }
+    return Boolean.FALSE;
+  }
+
+  private static boolean checkMissingSymlinkTarget(
+      Artifact file,
+      FileArtifactValue lastKnownData,
+      OutputChecker outputChecker,
+      ModifiedOutputsReceiver modifiedOutputsReceiver) {
+    if (lastKnownData.isRemote()
+        && !lastKnownData.wasMaterializedAsToplevelOutput()
+        && outputChecker.shouldTrustMetadata(file, lastKnownData)) {
+      return false;
+    }
+    modifiedOutputsReceiver.reportModifiedOutputFile(/* maybeModifiedTime= */ -1, file);
+    return true;
+  }
+
+  private static AncestorDirState getCanonicalDirState(
+      Path dir, ConcurrentHashMap<Path, AncestorDirState> canonicalDirCache) {
+    AncestorDirState cached = canonicalDirCache.get(dir);
+    if (cached != null) {
+      return cached;
+    }
+
+    ArrayDeque<Path> uncached = new ArrayDeque<>();
+    Path cursor = dir;
+    AncestorDirState parentState = null;
+    while (cursor != null) {
+      AncestorDirState state = canonicalDirCache.get(cursor);
+      if (state != null) {
+        parentState = state;
+        break;
+      }
+      uncached.push(cursor);
+      cursor = cursor.getParentDirectory();
+    }
+
+    while (!uncached.isEmpty()) {
+      Path current = uncached.pop();
+      AncestorDirState existing = canonicalDirCache.get(current);
+      if (existing != null) {
+        parentState = existing;
+        continue;
+      }
+      AncestorDirState computed;
+      if (parentState == AncestorDirState.INVALID) {
+        computed = AncestorDirState.INVALID;
+      } else if (parentState == AncestorDirState.MISSING_UNDER_CANONICAL_ANCESTOR) {
+        computed = AncestorDirState.MISSING_UNDER_CANONICAL_ANCESTOR;
+      } else {
+        computed = computeCanonicalDirState(current, /* isRoot= */ parentState == null);
+      }
+      AncestorDirState prev = canonicalDirCache.putIfAbsent(current, computed);
+      parentState = prev != null ? prev : computed;
+    }
+
+    return parentState;
+  }
+
+  private static AncestorDirState computeCanonicalDirState(Path current, boolean isRoot) {
+    try {
+      FileStatus stat = current.statIfFound(Symlinks.NOFOLLOW);
+      if (stat == null) {
+        return isRoot
+            ? AncestorDirState.INVALID
+            : AncestorDirState.MISSING_UNDER_CANONICAL_ANCESTOR;
+      }
+      if (!stat.isDirectory() || stat.isSymbolicLink()) {
+        return AncestorDirState.INVALID;
+      }
+      if (isRoot || current.getFileSystem().mayBeCaseOrNormalizationInsensitive()) {
+        return current.resolveSymbolicLinks().equals(current)
+            ? AncestorDirState.CANONICAL_DIR
+            : AncestorDirState.INVALID;
+      }
+      return AncestorDirState.CANONICAL_DIR;
+    } catch (IOException e) {
+      return AncestorDirState.INVALID;
     }
   }
 
@@ -1071,7 +1264,8 @@ public class FilesystemValueChecker {
       Supplier<NavigableSet<PathFragment>> sortedKnownModifiedOutputFiles,
       OutputChecker outputChecker,
       ModifiedOutputsReceiver modifiedOutputsReceiver,
-      ConcurrentHashMap<ParentDirectoryKey, ImmutableSet<String>> directoryEntriesCache)
+      ConcurrentHashMap<ParentDirectoryKey, ImmutableSet<String>> directoryEntriesCache,
+      ConcurrentHashMap<Path, AncestorDirState> canonicalDirCache)
       throws InterruptedException {
     boolean isDirty = false;
     for (Map.Entry<Artifact, FileArtifactValue> entry : actionValue.getAllFileValues().entrySet()) {
@@ -1080,7 +1274,8 @@ public class FilesystemValueChecker {
           outputChecker,
           entry,
           modifiedOutputsReceiver,
-          directoryEntriesCache)) {
+          directoryEntriesCache,
+          canonicalDirCache)) {
         isDirty = true;
       }
     }
@@ -1133,7 +1328,8 @@ public class FilesystemValueChecker {
                 outputChecker,
                 childEntry,
                 modifiedOutputsReceiver,
-                directoryEntriesCache)) {
+                directoryEntriesCache,
+                canonicalDirCache)) {
               isDirty = true;
             }
           }
@@ -1150,7 +1346,8 @@ public class FilesystemValueChecker {
                                     archivedRepresentation.archivedTreeFileArtifact(),
                                     archivedRepresentation.archivedFileValue()),
                                 modifiedOutputsReceiver,
-                                directoryEntriesCache))
+                                directoryEntriesCache,
+                                canonicalDirCache))
                     .orElse(false);
         if (scanResult.treeDirty()) {
           // Count the changed directory as one "file".
@@ -1166,7 +1363,8 @@ public class FilesystemValueChecker {
               outputChecker,
               childEntry,
               modifiedOutputsReceiver,
-              directoryEntriesCache)) {
+              directoryEntriesCache,
+              canonicalDirCache)) {
             isDirty = true;
           }
         }
@@ -1182,7 +1380,8 @@ public class FilesystemValueChecker {
                                     archivedRepresentation.archivedTreeFileArtifact(),
                                     archivedRepresentation.archivedFileValue()),
                                 modifiedOutputsReceiver,
-                                directoryEntriesCache))
+                                directoryEntriesCache,
+                                canonicalDirCache))
                     .orElse(false);
       }
     }
