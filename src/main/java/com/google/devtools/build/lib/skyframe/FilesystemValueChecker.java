@@ -138,7 +138,7 @@ public class FilesystemValueChecker {
   /**
    * Sentinel cached in {@code directoryEntriesCache} when a parent directory cannot be trusted for
    * negative-existence lookups (e.g. non-empty directory on a case- or normalization-insensitive
-   * filesystem, or an I/O error such as {@code ENOTDIR} or {@code EACCES}).
+   * filesystem, or an I/O error such as {@code EACCES} or {@code ELOOP}).
    */
   private static final ImmutableSet<String> FALLBACK_TO_STAT = ImmutableSet.of("\0");
 
@@ -438,8 +438,12 @@ public class FilesystemValueChecker {
     if (batchOutputChecker == null) {
       batchOutputChecker = outputChecker;
     }
+    int totalActions = 0;
+    for (List<Map.Entry<SkyKey, ActionExecutionValue>> shard : actionKeyShards) {
+      totalActions += shard.size();
+    }
     ConcurrentHashMap<ParentDirectoryKey, ImmutableSet<String>> directoryEntriesCache =
-        new ConcurrentHashMap<>();
+        new ConcurrentHashMap<>(Math.min(Math.max(64, totalActions / 2), 1 << 17));
     ConcurrentHashMap<Path, AncestorDirState> canonicalDirCache = new ConcurrentHashMap<>();
 
     boolean interrupted;
@@ -862,36 +866,115 @@ public class FilesystemValueChecker {
     PathFragment parentRel = rootRelative.getParentDirectory();
     String baseName = rootRelative.getBaseName();
     if (parentRel == null
+        || parentRel.containsUplevelReferences()
         || baseName.isEmpty()
         || baseName.equals(".")
         || baseName.equals("..")) {
       return false;
     }
-    ParentDirectoryKey key = new ParentDirectoryKey(file.getRoot(), parentRel);
-    ImmutableSet<String> entries =
+    ArtifactRoot root = file.getRoot();
+    ParentDirectoryKey key = new ParentDirectoryKey(root, parentRel);
+    ImmutableSet<String> entries = cache.get(key);
+    if (entries != null) {
+      return entries != FALLBACK_TO_STAT && !entries.contains(baseName);
+    }
+    if (isKnownAbsentFromCachedAncestor(root, parentRel, cache)) {
+      return true;
+    }
+    boolean[] newlyMissingParent = {false};
+    entries =
         cache.computeIfAbsent(
             key,
             k -> {
               Path parentDir = k.root().getRoot().getRelative(k.rootRelativeParent());
               try {
                 Collection<String> rawEntries =
-                    parentDir.getFileSystem().getDirectoryEntries(parentDir.asFragment());
-                if (rawEntries.isEmpty()) {
+                    parentDir.getFileSystem().getDirectoryEntriesIfFound(parentDir.asFragment());
+                if (rawEntries == null) {
+                  // Missing parent directory, dangling symlink, or non-directory ancestor
+                  // (ENOENT/ENOTDIR) means no child can exist.
+                  newlyMissingParent[0] = true;
                   return ImmutableSet.of();
                 }
-                if (parentDir.getFileSystem().mayBeCaseOrNormalizationInsensitive()) {
-                  return FALLBACK_TO_STAT;
-                }
-                return ImmutableSet.copyOf(rawEntries);
-              } catch (FileNotFoundException e) {
-                // Missing parent directory (or dangling directory symlink) means no child can
-                // exist.
-                return ImmutableSet.of();
+                return toCachedDirectoryEntries(parentDir, rawEntries);
               } catch (IOException e) {
                 return FALLBACK_TO_STAT;
               }
             });
+    if (newlyMissingParent[0]) {
+      populateMissingAncestors(root, parentRel, cache);
+    }
     return entries != FALLBACK_TO_STAT && !entries.contains(baseName);
+  }
+
+  private static ImmutableSet<String> toCachedDirectoryEntries(
+      Path dir, Collection<String> rawEntries) {
+    if (rawEntries.isEmpty()) {
+      return ImmutableSet.of();
+    }
+    if (dir.getFileSystem().mayBeCaseOrNormalizationInsensitive()) {
+      return FALLBACK_TO_STAT;
+    }
+    return ImmutableSet.copyOf(rawEntries);
+  }
+
+  private static boolean isKnownAbsentFromCachedAncestor(
+      ArtifactRoot root,
+      PathFragment parentRel,
+      ConcurrentHashMap<ParentDirectoryKey, ImmutableSet<String>> cache) {
+    PathFragment child = parentRel;
+    PathFragment ancestor = child.getParentDirectory();
+    while (ancestor != null) {
+      ImmutableSet<String> ancestorEntries = cache.get(new ParentDirectoryKey(root, ancestor));
+      if (ancestorEntries != null) {
+        if (ancestorEntries != FALLBACK_TO_STAT
+            && (ancestorEntries.isEmpty() || !ancestorEntries.contains(child.getBaseName()))) {
+          if (!child.equals(parentRel)) {
+            cache.putIfAbsent(new ParentDirectoryKey(root, child), ImmutableSet.of());
+          }
+          cache.putIfAbsent(new ParentDirectoryKey(root, parentRel), ImmutableSet.of());
+          return true;
+        }
+        return false;
+      }
+      child = ancestor;
+      ancestor = child.getParentDirectory();
+    }
+    return false;
+  }
+
+  private static void populateMissingAncestors(
+      ArtifactRoot root,
+      PathFragment missingParentRel,
+      ConcurrentHashMap<ParentDirectoryKey, ImmutableSet<String>> cache) {
+    PathFragment ancestor = missingParentRel.getParentDirectory();
+    while (ancestor != null) {
+      ParentDirectoryKey ancestorKey = new ParentDirectoryKey(root, ancestor);
+      if (cache.containsKey(ancestorKey)) {
+        return;
+      }
+      boolean[] ancestorMissing = {false};
+      cache.computeIfAbsent(
+          ancestorKey,
+          k -> {
+            Path ancestorDir = k.root().getRoot().getRelative(k.rootRelativeParent());
+            try {
+              Collection<String> rawEntries =
+                  ancestorDir.getFileSystem().getDirectoryEntriesIfFound(ancestorDir.asFragment());
+              if (rawEntries == null) {
+                ancestorMissing[0] = true;
+                return ImmutableSet.of();
+              }
+              return toCachedDirectoryEntries(ancestorDir, rawEntries);
+            } catch (IOException e) {
+              return FALLBACK_TO_STAT;
+            }
+          });
+      if (!ancestorMissing[0]) {
+        return;
+      }
+      ancestor = ancestor.getParentDirectory();
+    }
   }
 
   private boolean artifactIsDirtyWithDirectSystemCalls(

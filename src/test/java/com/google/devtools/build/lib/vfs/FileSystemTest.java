@@ -653,6 +653,21 @@ public abstract class FileSystemTest {
     assertThat(x).hasMessageThat().endsWith(somePath + " (No such file or directory)");
   }
 
+  @Test
+  public void testGetDirectoryEntriesIfFound() throws Exception {
+    Path dir = absolutize("if_found_dir");
+    dir.createDirectory();
+    FileSystemUtils.createEmptyFile(dir.getChild("a"));
+    FileSystemUtils.createEmptyFile(dir.getChild("b"));
+
+    assertThat(testFS.getDirectoryEntriesIfFound(dir.asFragment())).containsExactly("a", "b");
+    assertThat(testFS.getDirectoryEntriesIfFound(xEmptyDirectory.asFragment())).isEmpty();
+    assertThat(testFS.getDirectoryEntriesIfFound(testFS.getPath("/non-existing-path").asFragment()))
+        .isNull();
+    assertThat(testFS.getDirectoryEntriesIfFound(xFile.asFragment())).isNull();
+    assertThat(testFS.getDirectoryEntriesIfFound(xFile.getChild("child").asFragment())).isNull();
+  }
+
   // Test the removal of items
   @Test
   public void testDeleteDirectory() throws Exception {

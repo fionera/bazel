@@ -147,7 +147,34 @@ public class UnixFileSystemTest extends SymlinkAwareFileSystemTest {
     dir.chmod(0333); // unreadable
 
     assertThrows(FileAccessException.class, dir::getDirectoryEntries);
+    assertThrows(
+        FileAccessException.class, () -> testFS.getDirectoryEntriesIfFound(dir.asFragment()));
     assertThrows(FileAccessException.class, () -> dir.readdir(Symlinks.NOFOLLOW));
+  }
+
+  @Test
+  public void testGetDirectoryEntriesIfFound() throws Exception {
+    Path dir = absolutize("dir_if_found");
+    dir.createDirectoryAndParents();
+    Path file = dir.getChild("file");
+    FileSystemUtils.createEmptyFile(file);
+
+    assertThat(testFS.getDirectoryEntriesIfFound(dir.asFragment())).containsExactly("file");
+    assertThat(testFS.getDirectoryEntriesIfFound(absolutize("missing").asFragment())).isNull();
+    assertThat(testFS.getDirectoryEntriesIfFound(file.asFragment())).isNull();
+    assertThat(testFS.getDirectoryEntriesIfFound(file.getChild("nested").asFragment())).isNull();
+
+    Path dangling = absolutize("dangling_link");
+    dangling.createSymbolicLink(absolutize("missing_target").asFragment());
+    assertThat(testFS.getDirectoryEntriesIfFound(dangling.asFragment())).isNull();
+
+    Path linkA = absolutize("loop_a");
+    Path linkB = absolutize("loop_b");
+    linkA.createSymbolicLink(linkB.asFragment());
+    linkB.createSymbolicLink(linkA.asFragment());
+    assertThrows(
+        FileSymlinkLoopException.class,
+        () -> testFS.getDirectoryEntriesIfFound(linkA.asFragment()));
   }
 
   @Test

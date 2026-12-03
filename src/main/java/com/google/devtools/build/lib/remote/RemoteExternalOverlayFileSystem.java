@@ -921,6 +921,12 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem implements
   }
 
   @Override
+  @Nullable
+  public Collection<String> getDirectoryEntriesIfFound(PathFragment path) throws IOException {
+    return fsForPath(path).getDirectoryEntriesIfFound(path);
+  }
+
+  @Override
   public boolean isReadable(PathFragment path) throws IOException {
     return fsForPath(path).isReadable(path);
   }

@@ -299,6 +299,14 @@ public final class FilesystemValueCheckerTest {
     }
 
     @Override
+    @Nullable
+    public synchronized Collection<String> getDirectoryEntriesIfFound(PathFragment path)
+        throws IOException {
+      getDirectoryEntriesCount.incrementAndGet();
+      return super.getDirectoryEntriesIfFound(path);
+    }
+
+    @Override
     public PathFragment readSymbolicLink(PathFragment path) throws IOException {
       if (readlinkThrowsIoException) {
         throw new IOException("readlink failed");
@@ -2662,7 +2670,8 @@ public final class FilesystemValueCheckerTest {
                 (ignored, ignored2) -> {});
     assertThat(dirty).isEmpty();
     assertThat(fs.statCount.get()).isEqualTo(0);
-    assertThat(fs.getDirectoryEntriesCount.get()).isEqualTo(2);
+    // /bin/pkg, /bin/missing_pkg, and /bin (cached while walking missing_pkg's ancestors).
+    assertThat(fs.getDirectoryEntriesCount.get()).isEqualTo(3);
 
     // Externally creating one output invalidates only that action and stats only that file.
     FileSystemUtils.writeContentAsLatin1(targetArtifact.getPath(), "external-content");
@@ -2683,7 +2692,132 @@ public final class FilesystemValueCheckerTest {
     // Only the dirty output is statted (statIfFound + getLastModifiedTimeNanos); the other 24
     // absent remote outputs still skip stat.
     assertThat(fs.statCount.get()).isEqualTo(2);
-    assertThat(fs.getDirectoryEntriesCount.get()).isEqualTo(2);
+    assertThat(fs.getDirectoryEntriesCount.get()).isEqualTo(3);
+  }
+
+  @Test
+  public void testRemoteOutputs_missingAncestorSubtreeShortCircuitsSiblingSubdirs()
+      throws Exception {
+    fs.getPath("/bin/unrelated").createDirectoryAndParents();
+    ImmutableMap.Builder<Artifact, FileArtifactValue> outputs = ImmutableMap.builder();
+    for (int i = 0; i < 25; i++) {
+      Artifact out = createDerivedArtifact("missing_root/sub" + i + "/f" + i);
+      outputs.put(out, createRemoteMetadata("sub-" + i));
+    }
+    // Outputs under a different missing top-level package also short-circuit via cached /bin.
+    for (int i = 0; i < 5; i++) {
+      Artifact out = createDerivedArtifact("other_missing_root/deep/dir" + i + "/g" + i);
+      outputs.put(out, createRemoteMetadata("other-" + i));
+    }
+    SkyKey key = ActionLookupData.create(ACTION_LOOKUP_KEY, 0);
+    differencer.inject(
+        ImmutableMap.of(
+            key, Delta.justNew(ActionsTestUtil.createActionExecutionValue(outputs.buildOrThrow()))));
+    assertThat(evaluator.evaluate(ImmutableList.of(key), EVALUATION_OPTIONS).hasError()).isFalse();
+
+    fs.resetCounters();
+    Collection<SkyKey> dirty =
+        new FilesystemValueChecker(
+                /* tsgm= */ null,
+                SyscallCache.NO_CACHE,
+                XattrProviderOverrider.NO_OVERRIDE,
+                FSVC_THREADS_FOR_TEST)
+            .getDirtyActionValues(
+                evaluator.getValues(),
+                /* batchStatter= */ null,
+                ModifiedFileSet.EVERYTHING_MODIFIED,
+                OutputChecker.TRUST_ALL,
+                (ignored, ignored2) -> {});
+    assertThat(dirty).isEmpty();
+    assertThat(fs.statCount.get()).isEqualTo(0);
+    // Only 3 directory reads total: missing_root/sub0 -> missing_root -> /bin. All 24 remaining
+    // missing_root/sub* dirs and all 5 other_missing_root/deep/dir* dirs hit cached ancestors.
+    assertThat(fs.getDirectoryEntriesCount.get()).isEqualTo(3);
+  }
+
+  @Test
+  public void testRemoteOutputs_nonDirectoryAncestorCachesAbsenceWithoutHidingFileItself()
+      throws Exception {
+    Path blocker = fs.getPath("/bin/pkg/blocker");
+    blocker.getParentDirectory().createDirectoryAndParents();
+    FileSystemUtils.writeContentAsLatin1(blocker, "regular-file");
+
+    SkyKey nestedKey = ActionLookupData.create(ACTION_LOOKUP_KEY, 0);
+    ImmutableMap<Artifact, FileArtifactValue> nestedOutputs =
+        ImmutableMap.of(
+            createDerivedArtifact("pkg/blocker/sub1/f1"), createRemoteMetadata("f1"),
+            createDerivedArtifact("pkg/blocker/sub2/f2"), createRemoteMetadata("f2"));
+    SkyKey fileKey = ActionLookupData.create(ACTION_LOOKUP_KEY, 1);
+    Artifact blockerArtifact = createDerivedArtifact("pkg/blocker");
+
+    differencer.inject(
+        ImmutableMap.of(
+            nestedKey,
+            Delta.justNew(ActionsTestUtil.createActionExecutionValue(nestedOutputs)),
+            fileKey,
+            actionValueWithMetadata(blockerArtifact, createRemoteMetadata("different-remote"))));
+    assertThat(
+            evaluator.evaluate(ImmutableList.of(nestedKey, fileKey), EVALUATION_OPTIONS).hasError())
+        .isFalse();
+
+    fs.resetCounters();
+    Collection<SkyKey> dirty =
+        new FilesystemValueChecker(
+                /* tsgm= */ null,
+                SyscallCache.NO_CACHE,
+                XattrProviderOverrider.NO_OVERRIDE,
+                FSVC_THREADS_FOR_TEST)
+            .getDirtyActionValues(
+                evaluator.getValues(),
+                /* batchStatter= */ null,
+                ModifiedFileSet.EVERYTHING_MODIFIED,
+                OutputChecker.TRUST_ALL,
+                (ignored, ignored2) -> {});
+    // pkg/blocker itself exists as a regular file and must be flagged dirty, while children beneath
+    // pkg/blocker cannot exist (ENOTDIR) and remain trusted remote.
+    assertThat(dirty).containsExactly(fileKey);
+    // Only blockerArtifact is statted (statIfFound + getLastModifiedTimeNanos); nested children
+    // under pkg/blocker do not stat.
+    assertThat(fs.statCount.get()).isEqualTo(2);
+  }
+
+  @Test
+  public void testRemoteOutputs_caseInsensitiveMissingAncestorStillShortCircuits()
+      throws Exception {
+    fs.caseOrNormalizationInsensitive = true;
+    fs.getPath("/bin").createDirectoryAndParents();
+    FileSystemUtils.writeContentAsLatin1(fs.getPath("/bin/EXISTING"), "x");
+
+    ImmutableMap.Builder<Artifact, FileArtifactValue> outputs = ImmutableMap.builder();
+    for (int i = 0; i < 10; i++) {
+      Artifact out = createDerivedArtifact("missing_root/sub" + i + "/f" + i);
+      outputs.put(out, createRemoteMetadata("sub-" + i));
+    }
+    SkyKey key = ActionLookupData.create(ACTION_LOOKUP_KEY, 0);
+    differencer.inject(
+        ImmutableMap.of(
+            key, Delta.justNew(ActionsTestUtil.createActionExecutionValue(outputs.buildOrThrow()))));
+    assertThat(evaluator.evaluate(ImmutableList.of(key), EVALUATION_OPTIONS).hasError()).isFalse();
+
+    fs.resetCounters();
+    Collection<SkyKey> dirty =
+        new FilesystemValueChecker(
+                /* tsgm= */ null,
+                SyscallCache.NO_CACHE,
+                XattrProviderOverrider.NO_OVERRIDE,
+                FSVC_THREADS_FOR_TEST)
+            .getDirtyActionValues(
+                evaluator.getValues(),
+                /* batchStatter= */ null,
+                ModifiedFileSet.EVERYTHING_MODIFIED,
+                OutputChecker.TRUST_ALL,
+                (ignored, ignored2) -> {});
+    assertThat(dirty).isEmpty();
+    assertThat(fs.statCount.get()).isEqualTo(0);
+    // missing_root/sub0 -> missing_root -> /bin (non-empty => FALLBACK_TO_STAT). Remaining sub1..9
+    // still short-circuit via cached missing_root (empty/missing is valid even on case-insensitive
+    // filesystems).
+    assertThat(fs.getDirectoryEntriesCount.get()).isEqualTo(3);
   }
 
   @Test

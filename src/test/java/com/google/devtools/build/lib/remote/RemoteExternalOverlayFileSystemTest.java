@@ -114,6 +114,54 @@ public final class RemoteExternalOverlayFileSystemTest {
   }
 
   @Test
+  public void getDirectoryEntriesIfFound_forwardsToNativeAndOverlay() throws Exception {
+    var digestUtil = new DigestUtil(SyscallCache.NO_CACHE, DigestHashFunction.SHA256);
+    var nativeFs = new InMemoryFileSystem(DigestHashFunction.SHA256);
+    var externalRoot = PathFragment.create("/output/external");
+    var overlay = new RemoteExternalOverlayFileSystem(externalRoot, nativeFs);
+
+    var nativeDir = overlay.getPath("/output/bin/dir");
+    nativeDir.createDirectoryAndParents();
+    var nativeFile = nativeDir.getChild("f.txt");
+    FileSystemUtils.writeContentAsLatin1(nativeFile, "hello");
+
+    assertThat(overlay.getDirectoryEntriesIfFound(nativeDir.asFragment())).containsExactly("f.txt");
+    assertThat(overlay.getDirectoryEntriesIfFound(PathFragment.create("/output/bin/missing")))
+        .isNull();
+    assertThat(overlay.getDirectoryEntriesIfFound(nativeFile.asFragment())).isNull();
+
+    var prefetcher = mock(AbstractActionInputPrefetcher.class);
+    when(prefetcher.isAvailable(any(), any())).thenCallRealMethod();
+    overlay.beforeCommand(
+        new InMemoryCombinedCache(digestUtil),
+        prefetcher,
+        new Reporter(),
+        "build-request",
+        "command",
+        () -> mock(MemoizingEvaluator.class),
+        Duration.ofMinutes(1));
+    try {
+      var repo = RepositoryName.create("repo");
+      var root =
+          Directory.newBuilder()
+              .addFiles(
+                  FileNode.newBuilder()
+                      .setName("entry.txt")
+                      .setDigest(digestUtil.computeAsUtf8("x")))
+              .build();
+      overlay.injectUploadedRepo(repo, Tree.newBuilder().setRoot(root).build(), "marker");
+      assertThat(overlay.getDirectoryEntriesIfFound(externalRoot.getRelative("repo")))
+          .containsExactly("entry.txt");
+      assertThat(overlay.getDirectoryEntriesIfFound(externalRoot.getRelative("repo/missing")))
+          .isNull();
+      assertThat(overlay.getDirectoryEntriesIfFound(externalRoot.getRelative("repo/entry.txt")))
+          .isNull();
+    } finally {
+      overlay.afterCommand();
+    }
+  }
+
+  @Test
   public void injectUploadedRepo_keepsNativeFilesWhenInstallingMetadata() throws Exception {
     var digestUtil = new DigestUtil(SyscallCache.NO_CACHE, DigestHashFunction.SHA256);
     var nativeFs =
