@@ -1139,6 +1139,7 @@ public class ActionExecutionFunction implements SkyFunction {
         afterExecution
             ? state.getOrCreateLateDiscoveredInputArtifactData(totalUnknown)
             : state.inputArtifactData;
+    inputData.ensureAdditionalCapacity(totalUnknown);
 
     populateDirectDiscoveredInputs(
         directUnknownLeaves, nonMandatoryDiscovered, inputData, env, action);
