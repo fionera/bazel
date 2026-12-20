@@ -242,6 +242,20 @@ public abstract sealed class NestedSetBuilder<E> {
   }
 
   /**
+   * Builds the nested set with {@link NestedSetOwnerScope#NO_IDENTITY_OWNER} without touching any
+   * thread-local {@link NestedSetOwnerScope}. Suitable for internal Skyframe bookkeeping sets (such
+   * as transitive {@code Package.Metadata} sets) that are serialized by Skycache but never exposed
+   * as Starlark depsets.
+   */
+  public final NestedSet<E> buildWithNoIdentityOwner() {
+    try {
+      return buildInternal(InterruptStrategy.CRASH, NestedSetOwnerScope.NO_IDENTITY_SCOPE);
+    } catch (InterruptedException e) {
+      throw new IllegalStateException("Cannot throw with InterruptStrategy.CRASH", e);
+    }
+  }
+
+  /**
    * Similar to {@link #build} except that if any subset is based on a deserialization future and an
    * interrupt is observed, {@link InterruptedException} is propagated.
    */

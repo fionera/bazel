@@ -123,7 +123,8 @@ public final class ConfiguredTargetAndDataProducer
 
   private void acceptValue(ConfiguredTargetValue configuredTargetValue) {
     this.configuredTargetValue = configuredTargetValue;
-    if (transitiveState.storeTransitivePackages()) {
+    if (transitiveState.storeTransitivePackages()
+        && configuredTargetValue.getTransitivePackages() != null) {
       transitiveState.updateTransitivePackages(
           ConfiguredTargetKey.fromConfiguredTarget(configuredTargetValue.getConfiguredTarget()),
           configuredTargetValue.getTransitivePackages());

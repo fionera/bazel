@@ -179,7 +179,8 @@ public final class SkyValueRetrieverUtils {
       }
       return new RetrievedValue(innerValue);
     }
-    if (analysisCachingDeps.getSkycacheAnalysisOnly()) {
+    if (analysisCachingDeps.getSkycacheAnalysisOnly()
+        && env.getMaxTransitiveSourceVersionSoFar() != null) {
       return new NoCachedData(MissReason.MISS_REASON_MISSING_MTSV);
     }
     return retrievalResult;

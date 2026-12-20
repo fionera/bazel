@@ -37,6 +37,7 @@ import com.github.luben.zstd.ZstdOutputStreamNoFinalizer;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Function;
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableSet;
 import com.google.common.util.concurrent.AsyncFunction;
 import com.google.common.util.concurrent.FutureCallback;
 import com.google.common.util.concurrent.Futures;
@@ -169,6 +170,23 @@ final class FileDependencySerializer {
 
   @VisibleForTesting public static final int COMPRESSION_NUM_BYTES_THRESHOLD = 580;
 
+  /** Sentinel path emitted when an entry depends on a file outside known roots (always invalidates). */
+  static final PathFragment OUTSIDE_WORKSPACE_SENTINEL =
+      PathFragment.create("__OUTSIDE_WORKSPACE__");
+
+  /** Sentinel path emitted when an entry traverses an untracked external/absolute symlink. */
+  static final PathFragment UNTRACKED_EXTERNAL_SYMLINK_SENTINEL =
+      PathFragment.create("__UNTRACKED_EXTERNAL_SYMLINK__");
+
+  /** Configuration controlling external-repo path namespacing and tracked external symlinks. */
+  public record PathConfig(
+      @Nullable Path workspace,
+      @Nullable Path externalReposDir,
+      ImmutableSet<PathFragment> trackedExternalSymlinks) {
+    public static final PathConfig LEGACY_UNSCOPED =
+        new PathConfig(/* workspace= */ null, /* externalReposDir= */ null, ImmutableSet.of());
+  }
+
   private static final Comparator<NodeInvalidationDataInfo> NODE_DEPENDENCY_COMPARATOR =
       Comparator.comparingInt(NodeInvalidationDataInfo::cardinality)
           .reversed()
@@ -211,6 +229,7 @@ final class FileDependencySerializer {
    * pass false and keep every bitmap.
    */
   private final boolean releaseBitmaps;
+  private final PathConfig pathConfig;
 
   FileDependencySerializer(
       LongVersionGetter versionGetter,
@@ -220,6 +239,26 @@ final class FileDependencySerializer {
       @Nullable ProfileCollector profileCollector,
       LeafIdAssignment leafIds,
       boolean releaseBitmaps) {
+    this(
+        versionGetter,
+        graph,
+        writer,
+        executor,
+        profileCollector,
+        leafIds,
+        releaseBitmaps,
+        PathConfig.LEGACY_UNSCOPED);
+  }
+
+  FileDependencySerializer(
+      LongVersionGetter versionGetter,
+      InMemoryGraph graph,
+      KeyValueWriter writer,
+      SafeExecutor executor,
+      @Nullable ProfileCollector profileCollector,
+      LeafIdAssignment leafIds,
+      boolean releaseBitmaps,
+      PathConfig pathConfig) {
     this.versionGetter = versionGetter;
     this.graph = graph;
     this.writer = writer;
@@ -228,6 +267,64 @@ final class FileDependencySerializer {
     this.profileCollector = profileCollector;
     this.leafIds = leafIds;
     this.releaseBitmaps = releaseBitmaps;
+    this.pathConfig = checkNotNull(pathConfig);
+  }
+
+  private boolean isUnderExternalRepos(RootedPath rootedPath) {
+    Path ext = pathConfig.externalReposDir();
+    return ext != null && !rootedPath.getRoot().isAbsolute() && rootedPath.getRoot().asPath().startsWith(ext);
+  }
+
+  /**
+   * Maps a {@link RootedPath} into the canonical wire invalidation path namespace:
+   * <ul>
+   *   <li>Main workspace paths remain workspace-relative ({@code apps/web/BUILD.bazel}).</li>
+   *   <li>External repository paths under {@code <output_base>/external/<repo>} are namespaced as
+   *       {@code external/<repo>/<rel>} so they never collide with main-repo paths.</li>
+   *   <li>Paths from unknown non-workspace roots emit {@link #OUTSIDE_WORKSPACE_SENTINEL}
+   *       (fail-closed).</li>
+   * </ul>
+   */
+  private PathFragment toCanonicalInvalidationPath(RootedPath rootedPath) {
+    if (pathConfig.workspace() == null) {
+      return rootedPath.getRootRelativePath();
+    }
+    if (!rootedPath.getRoot().isAbsolute()) {
+      Path rootPath = rootedPath.getRoot().asPath();
+      if (rootPath.equals(pathConfig.workspace())) {
+        return rootedPath.getRootRelativePath();
+      }
+      Path ext = pathConfig.externalReposDir();
+      if (ext != null && rootPath.startsWith(ext)) {
+        PathFragment repoRel = rootPath.relativeTo(ext);
+        PathFragment base = PathFragment.create("external").getRelative(repoRel);
+        PathFragment rel = rootedPath.getRootRelativePath();
+        return rel.isEmpty() ? base : base.getRelative(rel);
+      }
+    } else {
+      Path absPath = rootedPath.asPath();
+      if (absPath.startsWith(pathConfig.workspace())) {
+        return absPath.relativeTo(pathConfig.workspace());
+      }
+      Path ext = pathConfig.externalReposDir();
+      if (ext != null && absPath.startsWith(ext)) {
+        return PathFragment.create("external").getRelative(absPath.relativeTo(ext));
+      }
+    }
+    return OUTSIDE_WORKSPACE_SENTINEL;
+  }
+
+  private boolean isTrackedExternalSymlink(RootedPath parentRootedPath, Path linkPath) {
+    if (pathConfig.trackedExternalSymlinks().isEmpty() || pathConfig.workspace() == null) {
+      return false;
+    }
+    if (!parentRootedPath.getRoot().isAbsolute()
+        && parentRootedPath.getRoot().asPath().equals(pathConfig.workspace())) {
+      PathFragment wsRel =
+          parentRootedPath.getRootRelativePath().getRelative(linkPath.getBaseName());
+      return pathConfig.trackedExternalSymlinks().contains(wsRel);
+    }
+    return false;
   }
 
   Counters getCounters() {
@@ -334,9 +431,33 @@ final class FileDependencySerializer {
     RootedPath rootedPath = key.argument();
     RootedPath parentRootedPath;
     // Builtin files don't change.
-    if ((rootedPath.getRoot().getFileSystem() instanceof BundledFileSystem)
-        // Assumes that the root folder doesn't change.
-        || (parentRootedPath = rootedPath.getParentDirectory()) == null) {
+    if (rootedPath.getRoot().getFileSystem() instanceof BundledFileSystem) {
+      counters.nodesWaitingForDeps.decrementAndGet();
+      return future.completeWith(CONSTANT_FILE);
+    }
+    parentRootedPath = rootedPath.getParentDirectory();
+    if (parentRootedPath == null) {
+      if (isUnderExternalRepos(rootedPath)) {
+        // Emit a leaf invalidation entry for the external repo root itself (`external/<repo>`)
+        // so `--override_repository` can invalidate targets depending on that external repo.
+        long rootMtsv;
+        try {
+          rootMtsv = getVersion(rootedPath, /* exists= */ true);
+        } catch (IOException e) {
+          counters.nodesWaitingForDeps.decrementAndGet();
+          counters.nodesWithProcessingErrors.incrementAndGet();
+          return future.failWith(e);
+        }
+        String cacheKey =
+            computeCacheKey(toCanonicalInvalidationPath(rootedPath), rootMtsv, FILE_KEY_DELIMITER);
+        FileInvalidationData.Builder rootData = FileInvalidationData.newBuilder();
+        KeyBytesProvider keyBytes = getKeyBytes(cacheKey, rootData::setOverflowKey);
+        byte[] dataBytes = rootData.build().toByteArray();
+        WriteStatus ws = putEntry(keyBytes, keyBytes.toBytes().length, dataBytes);
+        return future.completeWith(
+            new FileInvalidationDataInfo(cacheKey, ws, /* exists= */ true, rootMtsv, rootedPath));
+      }
+      // Assumes that the main workspace root folder doesn't change.
       counters.nodesWaitingForDeps.decrementAndGet();
       return future.completeWith(CONSTANT_FILE);
     }
@@ -419,6 +540,7 @@ final class FileDependencySerializer {
     private final FileInvalidationData.Builder data = FileInvalidationData.newBuilder();
     private final ArrayList<WriteStatus> writeStatuses = new ArrayList<>();
     private long mtsv;
+    private boolean forceFailClosedSentinel = false;
 
     private FileInvalidationDataUploader(
         RootedPath rootedPath,
@@ -435,7 +557,11 @@ final class FileDependencySerializer {
 
     @Override
     public FileInvalidationDataInfo apply(Void unused) {
-      String cacheKey = computeCacheKey(rootedPath.getRootRelativePath(), mtsv, FILE_KEY_DELIMITER);
+      PathFragment keyPath =
+          forceFailClosedSentinel
+              ? UNTRACKED_EXTERNAL_SYMLINK_SENTINEL
+              : toCanonicalInvalidationPath(rootedPath);
+      String cacheKey = computeCacheKey(keyPath, mtsv, FILE_KEY_DELIMITER);
       KeyBytesProvider keyBytes = getKeyBytes(cacheKey, data::setOverflowKey);
       byte[] dataBytes = data.build().toByteArray();
       long keyByteCount = keyBytes.toBytes().length;
@@ -492,6 +618,10 @@ final class FileDependencySerializer {
 
     private Symlink.Builder addSymlinksBuilder() {
       return data.addSymlinksBuilder();
+    }
+
+    private void markFailClosedSentinel() {
+      this.forceFailClosedSentinel = true;
     }
   }
 
@@ -572,8 +702,20 @@ final class FileDependencySerializer {
       FileInvalidationDataUploader uploader) {
     if (link.isAbsolute()) {
       if (isInTest()) {
-        // Test environments may use absolute symlinks, which aren't allowed in production
-        // environments with analysis caching. Skips further dependency resolution for those.
+        return immediateVoidFuture();
+      }
+      if (isUnderExternalRepos(parentRootedPath)
+          || isTrackedExternalSymlink(parentRootedPath, linkPath)) {
+        try {
+          uploader.updateMtsvIfGreater(getVersion(linkPath, /* exists= */ true));
+        } catch (IOException e) {
+          return immediateFailedFuture(e);
+        }
+        return immediateVoidFuture();
+      }
+      if (pathConfig.workspace() != null) {
+        // Fail closed on untracked absolute symlinks so they never serve stale cached entries.
+        uploader.markFailClosedSentinel();
         return immediateVoidFuture();
       }
       throw new IllegalStateException(
@@ -590,6 +732,19 @@ final class FileDependencySerializer {
       // one that immediately re-enters it, which is rewritten to stay within the root.
       PathFragment rewrittenLink = tryRewriteLinkWithinRoot(parentRootedPath, unresolvedTarget);
       if (rewrittenLink == null) {
+        if (isUnderExternalRepos(parentRootedPath)
+            || isTrackedExternalSymlink(parentRootedPath, linkPath)) {
+          try {
+            uploader.updateMtsvIfGreater(getVersion(linkPath, /* exists= */ true));
+          } catch (IOException e) {
+            return immediateFailedFuture(e);
+          }
+          return immediateVoidFuture();
+        }
+        if (pathConfig.workspace() != null) {
+          uploader.markFailClosedSentinel();
+          return immediateVoidFuture();
+        }
         throw new IllegalArgumentException(
             String.format(
                 "symlink link above root for %s : %s = (%s) + (%s)",
@@ -842,7 +997,8 @@ final class FileDependencySerializer {
             long mtsv = max(dirMtsv, fileMtsv);
 
             String cacheKey =
-                computeCacheKey(rootedPath.getRootRelativePath(), mtsv, DIRECTORY_KEY_DELIMITER);
+                computeCacheKey(
+                    toCanonicalInvalidationPath(rootedPath), mtsv, DIRECTORY_KEY_DELIMITER);
             KeyBytesProvider keyBytes = getKeyBytes(cacheKey, data::setOverflowKey);
             byte[] dataBytes = data.build().toByteArray();
 

@@ -262,6 +262,18 @@ public final class AnalysisCacheInvalidator {
             directExecutor());
 
     // 3. Submit the fingerprint to the analysis cache service
+    if (analysisCacheClient instanceof RemoteAnalysisCacheClient.ValidityCheckingClient checker) {
+      ListenableFuture<Boolean> validFuture =
+          Futures.transformAsync(
+              fingerprint,
+              f -> checker.isKeyValid(ByteString.copyFrom(f.toBytes())),
+              directExecutor());
+      return Futures.transform(
+          validFuture,
+          valid -> Boolean.TRUE.equals(valid) ? Optional.empty() : Optional.of(key),
+          directExecutor());
+    }
+
     ListenableFuture<LookupResult> responseFuture =
         Futures.transformAsync(
             fingerprint,

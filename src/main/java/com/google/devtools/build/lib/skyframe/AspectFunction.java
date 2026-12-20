@@ -941,14 +941,17 @@ final class AspectFunction implements SkyFunction {
       return null;
     }
 
-    NestedSet<Package.Metadata> transitivePackages =
-        storeTransitivePackages
-            ? NestedSetBuilder.<Package.Metadata>stableOrder()
-                .add(originalTarget.getPackageMetadata())
-                .addTransitive(transitiveState.transitivePackages())
-                .addTransitive(real.getTransitivePackages())
-                .buildUnowned()
-            : null;
+    NestedSet<Package.Metadata> transitivePackages = null;
+    if (storeTransitivePackages) {
+      NestedSetBuilder<Package.Metadata> builder =
+          NestedSetBuilder.<Package.Metadata>stableOrder()
+              .add(originalTarget.getPackageMetadata())
+              .addTransitive(transitiveState.transitivePackages());
+      if (real.getTransitivePackages() != null) {
+        builder.addTransitive(real.getTransitivePackages());
+      }
+      transitivePackages = builder.buildWithNoIdentityOwner();
+    }
 
     analysisProgressReceiver.doneConfigureAspect();
     return AspectValue.createForAlias(

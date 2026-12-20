@@ -13,6 +13,8 @@
 // limitations under the License.
 package com.google.devtools.build.lib.vfs;
 
+import static com.google.devtools.build.lib.vfs.PathFragment.pathFragmentCodec;
+
 import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
@@ -261,7 +263,12 @@ public abstract class Root implements Comparable<Root> {
 
   /** Serialization dependencies for {@link RootCodec}. */
   public static class RootCodecDependencies {
+    private static final int EXTERNAL_REPO_MARKER = 254;
+    private static final int OUTPUT_BASE_MARKER = 255;
+
     private final ImmutableList<Root> likelyPopularRoots;
+    @Nullable private final Path externalReposDir;
+    @Nullable private final Path outputBase;
 
     /** Convenience constructor for an instance with no likely roots. */
     public RootCodecDependencies() {
@@ -280,15 +287,37 @@ public abstract class Root implements Comparable<Root> {
      * will be emitted as a single byte. Upon deserializing, that exact Root will be returned
      * (thereby canonicalizing to that Root instance).
      *
-     * <p>Up to 255 likely roots may be specified. In practice, there should only be very few of
-     * them; each serialization event may incur an equality comparison with all the likely roots.
-     * Since the likely roots are checked in order, they should be ordered with the most likely ones
-     * coming first.
+     * <p>Up to 253 likely roots may be specified when portable external/output-base markers are
+     * active (255 otherwise).
      */
     public RootCodecDependencies(Iterable<Root> likelyPopularRoots) {
+      this(likelyPopularRoots, /* externalReposDir= */ null, /* outputBase= */ null);
+    }
+
+    /**
+     * Creates an instance with likely roots plus optional {@code externalReposDir}
+     * ({@code <output_base>/external}) and {@code outputBase} paths so external repository roots
+     * serialize portably across machines and output bases.
+     */
+    public RootCodecDependencies(
+        Iterable<Root> likelyPopularRoots,
+        @Nullable Path externalReposDir,
+        @Nullable Path outputBase) {
       this.likelyPopularRoots = ImmutableList.copyOf(likelyPopularRoots);
-      // max length 255; value at index i encoded as number i + 1; value 0 means "not one of these".
-      Preconditions.checkArgument(this.likelyPopularRoots.size() < 256);
+      this.externalReposDir = externalReposDir;
+      this.outputBase = outputBase;
+      int maxPopular = (externalReposDir != null || outputBase != null) ? 253 : 255;
+      Preconditions.checkArgument(this.likelyPopularRoots.size() <= maxPopular);
+    }
+
+    @Nullable
+    public Path getExternalReposDir() {
+      return externalReposDir;
+    }
+
+    @Nullable
+    public Path getOutputBase() {
+      return outputBase;
     }
   }
 
@@ -326,6 +355,22 @@ public abstract class Root implements Comparable<Root> {
         }
       }
 
+      if (root instanceof PathRoot pathRoot) {
+        Path path = pathRoot.asPath();
+        if (codecDeps.externalReposDir != null && path.startsWith(codecDeps.externalReposDir)) {
+          codedOut.write((byte) RootCodecDependencies.EXTERNAL_REPO_MARKER);
+          context.serializeLeaf(
+              path.relativeTo(codecDeps.externalReposDir), pathFragmentCodec(), codedOut);
+          return;
+        }
+        if (codecDeps.outputBase != null && path.startsWith(codecDeps.outputBase)) {
+          codedOut.write((byte) RootCodecDependencies.OUTPUT_BASE_MARKER);
+          context.serializeLeaf(
+              path.relativeTo(codecDeps.outputBase), pathFragmentCodec(), codedOut);
+          return;
+        }
+      }
+
       // Everything else.
       codedOut.write((byte) 0);
 
@@ -343,9 +388,29 @@ public abstract class Root implements Comparable<Root> {
     @Override
     public Root deserializeAsync(AsyncDeserializationContext context, CodedInputStream codedIn)
         throws SerializationException, IOException {
-      int likelyIndicator = codedIn.readRawByte();
+      int likelyIndicator = codedIn.readRawByte() & 0xFF;
       if (likelyIndicator != 0) {
         RootCodecDependencies codecDeps = context.getDependency(RootCodecDependencies.class);
+        if (likelyIndicator == RootCodecDependencies.EXTERNAL_REPO_MARKER) {
+          PathFragment rel = context.deserializeLeaf(codedIn, pathFragmentCodec());
+          if (codecDeps.externalReposDir == null) {
+            throw new SerializationException(
+                "Missing externalReposDir in RootCodecDependencies for external root: " + rel);
+          }
+          Root externalRoot = Root.fromPath(codecDeps.externalReposDir.getRelative(rel));
+          context.registerInitialValue(externalRoot);
+          return externalRoot;
+        }
+        if (likelyIndicator == RootCodecDependencies.OUTPUT_BASE_MARKER) {
+          PathFragment rel = context.deserializeLeaf(codedIn, pathFragmentCodec());
+          if (codecDeps.outputBase == null) {
+            throw new SerializationException(
+                "Missing outputBase in RootCodecDependencies for output-base root: " + rel);
+          }
+          Root outputBaseRoot = Root.fromPath(codecDeps.outputBase.getRelative(rel));
+          context.registerInitialValue(outputBaseRoot);
+          return outputBaseRoot;
+        }
         Root popularRoot = codecDeps.likelyPopularRoots.get(likelyIndicator - 1);
         context.registerInitialValue(popularRoot);
         return popularRoot;

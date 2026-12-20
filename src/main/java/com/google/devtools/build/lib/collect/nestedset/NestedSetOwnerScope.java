@@ -49,6 +49,12 @@ public final class NestedSetOwnerScope implements AutoCloseable {
   @SerializationConstant
   static final Object NO_IDENTITY_OWNER = new Object();
 
+  /**
+   * Immutable, thread-safe scope assigning {@link #NO_IDENTITY_OWNER} (index 0) without mutating
+   * the thread-local active {@link NestedSetOwnerScope}.
+   */
+  static final NestedSetOwnerScope NO_IDENTITY_SCOPE = new NestedSetOwnerScope(NO_IDENTITY_OWNER);
+
   private final Object owner;
   private int nextIndex = 0;
 

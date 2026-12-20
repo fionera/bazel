@@ -58,16 +58,19 @@ public sealed class RemoteConfiguredTargetValue
   @Nullable // Null after clearing.
   private TargetData targetData;
 
+  @Nullable private NestedSet<Package.Metadata> transitivePackages;
   @Nullable private final SkyKey queryKey;
   @Nullable private ImmutableList<SkyKey> queryDependencies;
 
   private RemoteConfiguredTargetValue(
       ConfiguredTarget configuredTarget,
       TargetData targetData,
+      @Nullable NestedSet<Package.Metadata> transitivePackages,
       @Nullable SkyKey queryKey,
       @Nullable ImmutableList<SkyKey> queryDependencies) {
     this.configuredTarget = configuredTarget;
     this.targetData = targetData;
+    this.transitivePackages = transitivePackages;
     this.queryKey = queryKey;
     this.queryDependencies = queryDependencies;
   }
@@ -76,8 +79,10 @@ public sealed class RemoteConfiguredTargetValue
   RemoteConfiguredTargetValue withQueryDependencies(
       SkyKey key, ImmutableList<SkyKey> dependencies) {
     return configuredTarget instanceof RuleConfiguredTarget ruleConfiguredTarget
-        ? new RemoteRuleConfiguredTargetValue(ruleConfiguredTarget, targetData, key, dependencies)
-        : new RemoteConfiguredTargetValue(configuredTarget, targetData, key, dependencies);
+        ? new RemoteRuleConfiguredTargetValue(
+            ruleConfiguredTarget, targetData, transitivePackages, key, dependencies)
+        : new RemoteConfiguredTargetValue(
+            configuredTarget, targetData, transitivePackages, key, dependencies);
   }
 
   @Override
@@ -92,10 +97,10 @@ public sealed class RemoteConfiguredTargetValue
     return configuredTarget;
   }
 
-  @Nullable // Never serialized.
+  @Nullable
   @Override
   public final NestedSet<Package.Metadata> getTransitivePackages() {
-    return null;
+    return transitivePackages;
   }
 
   @Override
@@ -103,6 +108,7 @@ public sealed class RemoteConfiguredTargetValue
     if (clearEverything) {
       configuredTarget = null;
       targetData = null;
+      transitivePackages = null;
       queryDependencies = null;
     }
   }
@@ -133,9 +139,10 @@ public sealed class RemoteConfiguredTargetValue
     RemoteRuleConfiguredTargetValue(
         RuleConfiguredTarget ruleConfiguredTarget,
         TargetData targetData,
+        @Nullable NestedSet<Package.Metadata> transitivePackages,
         @Nullable SkyKey queryKey,
         @Nullable ImmutableList<SkyKey> queryDependencies) {
-      super(ruleConfiguredTarget, targetData, queryKey, queryDependencies);
+      super(ruleConfiguredTarget, targetData, transitivePackages, queryKey, queryDependencies);
       this.actions = ruleConfiguredTarget.getActions();
     }
 
@@ -195,31 +202,31 @@ public sealed class RemoteConfiguredTargetValue
       TargetData targetData = obj.getTargetData();
       if (targetData != null) {
         context.serialize(targetData, codedOut);
-        return;
-      }
+      } else {
+        // Looks up the Target and serializes it as TargetData.
+        Label label = configuredTarget.getLabel();
+        var pkgFunction = context.getDependency(PrerequisitePackageFunction.class);
+        Package pkg;
+        try {
+          pkg = pkgFunction.getExistingPackage(label.getPackageIdentifier());
+        } catch (InterruptedException e) {
+          throw new SerializationException(
+              "serialization of ConfiguredTargetValue "
+                  + configuredTarget.getLabel()
+                  + " interrupted while looking up its package",
+              e);
+        }
 
-      // Looks up the Target and serializes it as TargetData.
-      Label label = configuredTarget.getLabel();
-      var pkgFunction = context.getDependency(PrerequisitePackageFunction.class);
-      Package pkg;
-      try {
-        pkg = pkgFunction.getExistingPackage(label.getPackageIdentifier());
-      } catch (InterruptedException e) {
-        throw new SerializationException(
-            "serialization of ConfiguredTargetValue "
-                + configuredTarget.getLabel()
-                + " interrupted while looking up its package",
-            e);
+        Target target;
+        try {
+          target = pkg.getTarget(label.getName());
+        } catch (NoSuchTargetException e) {
+          throw new IllegalStateException(
+              "The target associated with " + configuredTarget + " was unexpectedly missing", e);
+        }
+        context.serialize(target.reduceForSerialization(), codedOut);
       }
-
-      Target target;
-      try {
-        target = pkg.getTarget(label.getName());
-      } catch (NoSuchTargetException e) {
-        throw new IllegalStateException(
-            "The target associated with " + configuredTarget + " was unexpectedly missing", e);
-      }
-      context.serialize(target.reduceForSerialization(), codedOut);
+      context.serialize(obj.getTransitivePackages(), codedOut);
     }
 
     @Override
@@ -229,6 +236,7 @@ public sealed class RemoteConfiguredTargetValue
       var value = new DeserializationBuilder();
       context.deserialize(codedIn, value, DeserializationBuilder::setConfiguredTarget);
       context.deserialize(codedIn, value, DeserializationBuilder::setTargetData);
+      context.deserialize(codedIn, value, DeserializationBuilder::setTransitivePackages);
       return value;
     }
 
@@ -236,6 +244,7 @@ public sealed class RemoteConfiguredTargetValue
         implements DeferredValue<RemoteConfiguredTargetValue> {
       private ConfiguredTarget configuredTarget;
       private TargetData targetData;
+      @Nullable private NestedSet<Package.Metadata> transitivePackages;
 
       /**
        * Returns a new {@link RemoteConfiguredTargetValue} instance for every retrieval.
@@ -249,8 +258,10 @@ public sealed class RemoteConfiguredTargetValue
         checkNotNull(configuredTarget);
         checkNotNull(targetData);
         return configuredTarget instanceof RuleConfiguredTarget ruleConfiguredTarget
-            ? new RemoteRuleConfiguredTargetValue(ruleConfiguredTarget, targetData, null, null)
-            : new RemoteConfiguredTargetValue(configuredTarget, targetData, null, null);
+            ? new RemoteRuleConfiguredTargetValue(
+                ruleConfiguredTarget, targetData, transitivePackages, null, null)
+            : new RemoteConfiguredTargetValue(
+                configuredTarget, targetData, transitivePackages, null, null);
       }
 
       private static void setConfiguredTarget(DeserializationBuilder builder, Object value) {
@@ -259,6 +270,11 @@ public sealed class RemoteConfiguredTargetValue
 
       private static void setTargetData(DeserializationBuilder builder, Object value) {
         builder.targetData = (TargetData) value;
+      }
+
+      @SuppressWarnings("unchecked")
+      private static void setTransitivePackages(DeserializationBuilder builder, Object value) {
+        builder.transitivePackages = (NestedSet<Package.Metadata>) value;
       }
     }
   }

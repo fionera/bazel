@@ -11,6 +11,21 @@ filegroup(
 )
 
 java_test(
+    name = "SkycacheBzlmodPortabilityTest",
+    srcs = ["SkycacheBzlmodPortabilityTest.java"],
+    deps = [
+        "//src/main/java/com/google/devtools/build/lib/collect/nestedset",
+        "//src/main/java/com/google/devtools/build/lib/skyframe/serialization",
+        "//src/main/java/com/google/devtools/build/lib/vfs",
+        "//src/main/java/com/google/devtools/build/lib/vfs/inmemoryfs",
+        "//third_party/java/guava:collect",
+        "//third_party/java/junit",
+        "//third_party/java/protobuf:protobuf_lite",
+        "//third_party/java/truth",
+    ],
+)
+
+java_test(
     name = "AnalysisCacheInvalidatorTest",
     srcs = ["AnalysisCacheInvalidatorTest.java"],
     deps = [

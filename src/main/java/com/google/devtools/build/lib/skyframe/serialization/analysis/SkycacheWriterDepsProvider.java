@@ -14,6 +14,7 @@
 package com.google.devtools.build.lib.skyframe.serialization.analysis;
 
 import com.google.devtools.build.lib.skyframe.serialization.KeyValueWriter;
+import com.google.devtools.build.lib.versioning.LongVersionGetter;
 import java.util.concurrent.ExecutionException;
 import javax.annotation.Nullable;
 
@@ -34,4 +35,13 @@ public interface SkycacheWriterDepsProvider extends SkycacheCommonDepsProvider {
   void waitForUploadCompletion() throws InterruptedException, ExecutionException;
 
   boolean getEmitUploadedEvents();
+
+  default FileDependencySerializer.PathConfig getFileDependencyPathConfig() {
+    return FileDependencySerializer.PathConfig.LEGACY_UNSCOPED;
+  }
+
+  @Nullable
+  default LongVersionGetter getVersionGetterOverride() {
+    return null;
+  }
 }

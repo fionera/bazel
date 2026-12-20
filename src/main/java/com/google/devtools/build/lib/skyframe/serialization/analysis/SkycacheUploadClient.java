@@ -44,6 +44,7 @@ public final class SkycacheUploadClient {
 
   private final SelectedEntrySerializer selectedEntrySerializer;
   private final SelectedEntrySerializer.SerializationStatus writeStatuses;
+  private final boolean skycacheAnalysisOnly;
 
   public SkycacheUploadClient(
       FingerprintValueService fingerprintValueService,
@@ -54,6 +55,31 @@ public final class SkycacheUploadClient {
       LongVersionGetter versionGetter,
       boolean emitUploadedEvents,
       FileOpNodeMemoizingLookup fileOpNodes) {
+    this(
+        fingerprintValueService,
+        codecs,
+        frontierNodeVersion,
+        graph,
+        eventBus,
+        versionGetter,
+        emitUploadedEvents,
+        fileOpNodes,
+        /* skycacheAnalysisOnly= */ false,
+        FileDependencySerializer.PathConfig.LEGACY_UNSCOPED);
+  }
+
+  public SkycacheUploadClient(
+      FingerprintValueService fingerprintValueService,
+      ObjectCodecs codecs,
+      FrontierNodeVersion frontierNodeVersion,
+      InMemoryGraph graph,
+      EventBus eventBus,
+      LongVersionGetter versionGetter,
+      boolean emitUploadedEvents,
+      FileOpNodeMemoizingLookup fileOpNodes,
+      boolean skycacheAnalysisOnly,
+      FileDependencySerializer.PathConfig pathConfig) {
+    this.skycacheAnalysisOnly = skycacheAnalysisOnly;
 
     var fileDependencySerializer =
         new FileDependencySerializer(
@@ -68,7 +94,8 @@ public final class SkycacheUploadClient {
             LeafIdAssignment.lazy(),
             // In-degrees are still growing while this client uploads, so they cannot serve as
             // reference counts. See FileDependencySerializer#releaseBitmaps.
-            /* releaseBitmaps= */ false);
+            /* releaseBitmaps= */ false,
+            pathConfig);
     this.writeStatuses =
         new SelectedEntrySerializer.SerializationStatus(fileDependencySerializer.getCounters());
     var serializationStats = new SelectedEntrySerializer.SerializationStats();
@@ -93,6 +120,10 @@ public final class SkycacheUploadClient {
   public void tryUpload(SkyKey key, SkyValue value, SkyFunction.Environment env)
       throws InterruptedException {
     if (getLabel(key) == null) {
+      return;
+    }
+    if (skycacheAnalysisOnly
+        && !(key instanceof ActionLookupKey || key instanceof ActionLookupSummaryKey)) {
       return;
     }
     writeStatuses.selectedEntryStartingCapped();
