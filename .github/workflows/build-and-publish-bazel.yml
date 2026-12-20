@@ -95,7 +95,10 @@ jobs:
             //src/test/java/com/google/devtools/build/lib/buildtool:GenCqueryIntegrationTest
             //src/test/java/com/google/devtools/build/lib/exec:ExecTests
             //src/test/java/com/google/devtools/build/lib/skyframe:FileFunctionTest
+            //src/test/java/com/google/devtools/build/lib/skycache:GitWorkspaceTrackerTest
+            //src/test/java/com/google/devtools/build/lib/skycache:GrpcSkycacheClientTest
             //src/test/java/com/google/devtools/build/lib/skyframe/serialization/analysis:BazelSkycacheIntegrationTest
+            //src/test/java/com/google/devtools/build/lib/skyframe/serialization/analysis:SkycacheBzlmodPortabilityTest
             //src/test/java/com/google/devtools/build/lib/skyframe/toolchains:RegisteredToolchainsFunctionTest
             //src/test/java/com/google/devtools/build/lib/skyframe/toolchains:SingleToolchainResolutionFunctionTest
             //src/test/java/com/google/devtools/build/lib/skyframe/toolchains:ToolchainResolutionFunctionTest
