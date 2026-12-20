@@ -15,13 +15,17 @@ package com.google.devtools.build.lib.skyframe.serialization.analysis;
 
 import static java.util.Objects.requireNonNull;
 
+import com.google.common.collect.ImmutableSet;
 import com.google.common.util.concurrent.ListenableFuture;
 import com.google.devtools.build.lib.concurrent.safeexecutor.SafeExecutor;
 import com.google.devtools.build.lib.skyframe.serialization.FingerprintValueStore;
 import com.google.devtools.build.lib.skyframe.serialization.SkycacheMetadataParams;
 import com.google.devtools.build.lib.util.AbruptExitException;
+import com.google.devtools.build.lib.versioning.LongVersionGetter;
+import com.google.devtools.build.lib.vfs.PathFragment;
 import com.google.devtools.common.options.OptionsProvider;
 import java.util.Map;
+import java.util.Optional;
 import java.util.concurrent.atomic.AtomicLong;
 import javax.annotation.Nullable;
 
@@ -37,6 +41,37 @@ import javax.annotation.Nullable;
  * synchronously. Subsequent service get calls are thread safe.
  */
 public interface RemoteAnalysisCachingServicesSupplier {
+
+  /** Session state negotiated with a remote Skycache service before building {@link FrontierNodeVersion}. */
+  record ResolvedSession(
+      long evaluatingVersion,
+      Optional<ClientId> clientId,
+      @Nullable LongVersionGetter versionGetter,
+      ImmutableSet<PathFragment> trackedExternalSymlinks) {}
+
+  /**
+   * Optional extra environment fingerprint bytes (e.g. repo-affecting flags and host OS/CPU)
+   * folded into {@code starlarkSemanticsFingerprint} before negotiating a remote session.
+   */
+  default byte[] getExtraEnvironmentFingerprint(OptionsProvider optionsProvider) {
+    return new byte[0];
+  }
+
+  /**
+   * Optional hook invoked before constructing {@link FrontierNodeVersion} so a remote Skycache
+   * backend can resolve the authoritative {@code evaluatingVersion}, {@link ClientId}, and
+   * {@link LongVersionGetter} for the current workspace state.
+   */
+  default Optional<ResolvedSession> resolveSession(
+      OptionsProvider optionsProvider,
+      RemoteAnalysisCacheMode mode,
+      String configAndStarlarkSemanticsHash,
+      String bazelVersion,
+      boolean useFakeStampData,
+      String buildId)
+      throws AbruptExitException {
+    return Optional.empty();
+  }
 
   /**
    * Service definitions and parameters depend on the command options, which are allowed to vary

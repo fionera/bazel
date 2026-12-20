@@ -112,7 +112,7 @@ final class ConfiguredAspectProducer
       }
       configuredAspects.add(value);
       configuredAspectKeys.add(aspectKeys.get(depAspect.aspect()));
-      if (transitiveState.storeTransitivePackages()) {
+      if (transitiveState.storeTransitivePackages() && value.getTransitivePackages() != null) {
         transitiveState.updateTransitivePackages(
             value.getKeyForTransitivePackageTracking(), value.getTransitivePackages());
       }

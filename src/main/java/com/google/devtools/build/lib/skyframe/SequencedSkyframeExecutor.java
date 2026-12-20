@@ -875,6 +875,11 @@ public class SequencedSkyframeExecutor extends SkyframeExecutor {
     }
   }
 
+  @Override
+  public boolean supportsSkycacheAnalysisOnly() {
+    return true;
+  }
+
   public static Builder builder() {
     return new Builder();
   }

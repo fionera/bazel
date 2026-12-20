@@ -198,10 +198,10 @@ public final class TransitiveDependencyState {
         result.addTransitive(packageSet);
       }
 
-      // Built without an owner because transitivePackages is transient Skyframe bookkeeping that
-      // may be evaluated inside or outside NestedSetOwnerScope; RepoMappingManifestAction wraps it
-      // via NestedSetBuilder.owned when storing it in a serialized action field.
-      return result.buildUnowned();
+      // Built with NO_IDENTITY_OWNER so transitivePackages can be serialized by Skycache under
+      // --experimental_skycache_check_nested_set_owner=true without consuming indices in any
+      // ambient NestedSetOwnerScope.
+      return result.buildWithNoIdentityOwner();
     }
   }
 

@@ -161,9 +161,11 @@ public class AspectValue extends BasicActionLookupValue
     return getStringHelper().toString();
   }
 
-  private static class AspectValueWithTransitivePackages extends AspectValue {
+  @AutoCodec(deserializedInterface = DeserializedSkyValue.class)
+  @VisibleForSerialization
+  static class AspectValueWithTransitivePackages extends AspectValue {
     @Nullable
-    private transient NestedSet<Package.Metadata> transitivePackages; // Null after clear().
+    private NestedSet<Package.Metadata> transitivePackages; // Null after clear().
 
     @Nullable private AspectKey key;
 
@@ -177,7 +179,21 @@ public class AspectValue extends BasicActionLookupValue
       this.key = checkNotNull(key);
     }
 
+    @AutoCodec.Instantiator
+    AspectValueWithTransitivePackages(
+        ImmutableList<ActionAnalysisMetadata> actions,
+        Aspect aspect,
+        TransitiveInfoProviderMap providers,
+        boolean writesOutputToMasterLog,
+        @Nullable AspectKey key,
+        @Nullable NestedSet<Package.Metadata> transitivePackages) {
+      super(actions, aspect, providers, writesOutputToMasterLog);
+      this.key = key;
+      this.transitivePackages = transitivePackages;
+    }
+
     @Override
+    @Nullable
     public NestedSet<Package.Metadata> getTransitivePackages() {
       return transitivePackages;
     }
@@ -217,7 +233,9 @@ public class AspectValue extends BasicActionLookupValue
     }
   }
 
-  private static final class AspectValueWithTransitivePackagesForAlias
+  @AutoCodec(deserializedInterface = DeserializedSkyValue.class)
+  @VisibleForSerialization
+  static class AspectValueWithTransitivePackagesForAlias
       extends AspectValueWithTransitivePackages {
     private AspectValueWithTransitivePackagesForAlias(
         AspectKey key,
@@ -225,6 +243,17 @@ public class AspectValue extends BasicActionLookupValue
         ConfiguredAspect configuredAspect,
         NestedSet<Package.Metadata> transitivePackages) {
       super(key, aspect, configuredAspect, transitivePackages);
+    }
+
+    @AutoCodec.Instantiator
+    AspectValueWithTransitivePackagesForAlias(
+        ImmutableList<ActionAnalysisMetadata> actions,
+        Aspect aspect,
+        TransitiveInfoProviderMap providers,
+        boolean writesOutputToMasterLog,
+        @Nullable AspectKey key,
+        @Nullable NestedSet<Package.Metadata> transitivePackages) {
+      super(actions, aspect, providers, writesOutputToMasterLog, key, transitivePackages);
     }
   }
 
@@ -243,6 +272,8 @@ public class AspectValue extends BasicActionLookupValue
   private static final class RemoteAspectValue extends AspectValue implements DeserializedSkyValue {
     private final SkyKey queryKey;
     @Nullable private ImmutableList<SkyKey> queryDependencies;
+    @Nullable private NestedSet<Package.Metadata> transitivePackages;
+    @Nullable private AspectKey trackingKey;
 
     private RemoteAspectValue(AspectValue value, SkyKey key, ImmutableList<SkyKey> dependencies) {
       super(
@@ -252,6 +283,24 @@ public class AspectValue extends BasicActionLookupValue
           value.writesOutputToMasterLog);
       this.queryKey = key;
       this.queryDependencies = dependencies;
+      this.transitivePackages = value.getTransitivePackages();
+      this.trackingKey =
+          value.getTransitivePackages() != null
+              ? (value instanceof AspectValueWithTransitivePackages
+                  ? value.getKeyForTransitivePackageTracking()
+                  : (key instanceof AspectKey ak ? ak : null))
+              : null;
+    }
+
+    @Override
+    @Nullable
+    public NestedSet<Package.Metadata> getTransitivePackages() {
+      return transitivePackages;
+    }
+
+    @Override
+    public AspectKey getKeyForTransitivePackageTracking() {
+      return checkNotNull(trackingKey);
     }
 
     @Override
@@ -265,6 +314,8 @@ public class AspectValue extends BasicActionLookupValue
       super.clear(clearEverything);
       if (clearEverything) {
         queryDependencies = null;
+        transitivePackages = null;
+        trackingKey = null;
       }
     }
   }
@@ -273,6 +324,8 @@ public class AspectValue extends BasicActionLookupValue
       implements DeserializedSkyValue {
     private final SkyKey queryKey;
     @Nullable private ImmutableList<SkyKey> queryDependencies;
+    @Nullable private NestedSet<Package.Metadata> transitivePackages;
+    @Nullable private AspectKey trackingKey;
 
     private RemoteAspectValueForAlias(
         AspectValue value, SkyKey key, ImmutableList<SkyKey> dependencies) {
@@ -283,6 +336,24 @@ public class AspectValue extends BasicActionLookupValue
           value.writesOutputToMasterLog);
       this.queryKey = key;
       this.queryDependencies = dependencies;
+      this.transitivePackages = value.getTransitivePackages();
+      this.trackingKey =
+          value.getTransitivePackages() != null
+              ? (value instanceof AspectValueWithTransitivePackages
+                  ? value.getKeyForTransitivePackageTracking()
+                  : (key instanceof AspectKey ak ? ak : null))
+              : null;
+    }
+
+    @Override
+    @Nullable
+    public NestedSet<Package.Metadata> getTransitivePackages() {
+      return transitivePackages;
+    }
+
+    @Override
+    public AspectKey getKeyForTransitivePackageTracking() {
+      return checkNotNull(trackingKey);
     }
 
     @Override
@@ -296,6 +367,8 @@ public class AspectValue extends BasicActionLookupValue
       super.clear(clearEverything);
       if (clearEverything) {
         queryDependencies = null;
+        transitivePackages = null;
+        trackingKey = null;
       }
     }
   }

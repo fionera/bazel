@@ -27,6 +27,7 @@ FILES = [
     "execution_graph",
     "execution_graph_writer",
     "file_invalidation_data",
+    "skycache",
 ]
 
 [proto_library(
@@ -207,6 +208,12 @@ java_grpc_library(
     name = "command_server_java_grpc",
     srcs = [":command_server_proto"],
     deps = [":command_server_java_proto"],
+)
+
+java_grpc_library(
+    name = "skycache_java_grpc",
+    srcs = [":skycache_proto"],
+    deps = [":skycache_java_proto"],
 )
 
 proto_library(

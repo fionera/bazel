@@ -25,6 +25,7 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.flogger.GoogleLogger;
 import com.google.common.hash.HashCode;
+import com.google.common.hash.Hashing;
 import com.google.common.util.concurrent.Futures;
 import com.google.common.util.concurrent.ListenableFuture;
 import com.google.devtools.build.lib.actions.Artifact.ArtifactSerializationContext;
@@ -36,6 +37,7 @@ import com.google.devtools.build.lib.analysis.config.CoreOptions;
 import com.google.devtools.build.lib.analysis.config.FragmentOptions;
 import com.google.devtools.build.lib.analysis.test.TestConfiguration;
 import com.google.devtools.build.lib.cmdline.Label;
+import com.google.devtools.build.lib.cmdline.LabelConstants;
 import com.google.devtools.build.lib.concurrent.safeexecutor.SafeExecutor;
 import com.google.devtools.build.lib.concurrent.safeexecutor.SafeFutures;
 import com.google.devtools.build.lib.events.Event;
@@ -63,8 +65,13 @@ import com.google.devtools.build.lib.skyframe.serialization.analysis.ClientId.Sn
 import com.google.devtools.build.lib.skyframe.serialization.analysis.RemoteAnalysisCacheManager.AnalysisDeps;
 import com.google.devtools.build.lib.util.AbruptExitException;
 import com.google.devtools.build.lib.util.DetailedExitCode;
+import com.google.devtools.build.lib.versioning.LongVersionGetter;
+import com.google.devtools.build.lib.vfs.Path;
+import com.google.devtools.build.lib.vfs.PathFragment;
 import com.google.devtools.build.lib.vfs.Root;
 import com.google.devtools.build.lib.vfs.Root.RootCodecDependencies;
+import com.google.devtools.build.skyframe.IntVersion;
+import java.util.Optional;
 import com.google.devtools.common.options.OptionDefinition;
 import java.util.Collection;
 import java.util.Map;
@@ -126,22 +133,33 @@ public final class RemoteAnalysisCacheFactory {
 
     // Compute versions we are evaluating at
 
+    RemoteAnalysisCachingServicesSupplier servicesSupplier =
+        env.getBlazeWorkspace().remoteAnalysisCachingServicesSupplier();
+
     var workspaceInfoFromDiff = env.getWorkspaceInfoFromDiff();
     if (workspaceInfoFromDiff == null) {
       workspaceInfoFromDiff = new WorkspaceInfoFromDiff() {}; // Rely on default implementations
     }
-    ClientId clientId =
-        workspaceInfoFromDiff
-            .getSnapshot()
-            .orElse(new LongVersionClientId(workspaceInfoFromDiff.getEvaluatingVersion().getVal()));
     HashCode blazeInstallMD5 = computeBlazeInstallMD5(env, options);
 
-    byte[] starlarkSemanticsFingerprint =
+    byte[] rawStarlarkSemanticsFingerprint =
         BuildLanguageOptions.stableFingerprint(
                 env.getSkyframeExecutor()
                     .getEffectiveStarlarkSemantics(
                         env.getOptions().getOptions(BuildLanguageOptions.class)))
             .toByteArray();
+    byte[] extraEnvFingerprint = servicesSupplier.getExtraEnvironmentFingerprint(env.getOptions());
+    byte[] starlarkSemanticsFingerprint =
+        extraEnvFingerprint.length == 0
+            ? rawStarlarkSemanticsFingerprint
+            : Hashing.sha256()
+                .newHasher()
+                .putInt(rawStarlarkSemanticsFingerprint.length)
+                .putBytes(rawStarlarkSemanticsFingerprint)
+                .putInt(extraEnvFingerprint.length)
+                .putBytes(extraEnvFingerprint)
+                .hash()
+                .asBytes();
 
     // Skycache builds are primed with --check_visibility=true, so all cached entries
     // are computed with visibility checking turned on. In download mode, if the user specified
@@ -154,7 +172,7 @@ public final class RemoteAnalysisCacheFactory {
     BuildOptions trimmedTopLevelOptions = trimConfigurations(testTrimmedTopLevelOptions);
     String untrimmedConfigurationChecksum = trimConfigurations(topLevelOptions).checksum();
 
-    FrontierNodeVersion frontierNodeVersion =
+    FrontierNodeVersion provisionalVersion =
         new FrontierNodeVersion(
             trimmedTopLevelOptions.checksum(),
             blazeInstallMD5,
@@ -163,17 +181,54 @@ public final class RemoteAnalysisCacheFactory {
             nullToEmpty(options.getAnalysisCacheKeyDistinguisherForTesting()),
             env.getUseFakeStampData(),
             workspaceInfoFromDiff.getSnapshot());
+    Optional<RemoteAnalysisCachingServicesSupplier.ResolvedSession> resolvedSession =
+        servicesSupplier.resolveSession(
+            env.getOptions(),
+            options.getMode(),
+            provisionalVersion.getConfigAndStarlarkSemanticsHash(),
+            provisionalVersion.getReleaseVersionAndInstallationHash(BlazeVersionInfo.instance()),
+            env.getUseFakeStampData(),
+            env.getCommandId().toString());
+
+    IntVersion evaluatingVersion =
+        resolvedSession
+            .map(s -> IntVersion.of(s.evaluatingVersion()))
+            .orElse(workspaceInfoFromDiff.getEvaluatingVersion());
+    Optional<ClientId> snapshotClientId =
+        resolvedSession
+            .map(RemoteAnalysisCachingServicesSupplier.ResolvedSession::clientId)
+            .orElse(workspaceInfoFromDiff.getSnapshot());
+    ClientId clientId =
+        snapshotClientId.orElse(new LongVersionClientId(evaluatingVersion.getVal()));
+    LongVersionGetter effectiveVersionGetter =
+        resolvedSession
+            .map(RemoteAnalysisCachingServicesSupplier.ResolvedSession::versionGetter)
+            .orElse(env.getVersionGetter());
+    ImmutableSet<PathFragment> trackedExternalSymlinks =
+        resolvedSession
+            .map(RemoteAnalysisCachingServicesSupplier.ResolvedSession::trackedExternalSymlinks)
+            .orElse(ImmutableSet.of());
+
+    FrontierNodeVersion frontierNodeVersion =
+        resolvedSession.isPresent()
+            ? new FrontierNodeVersion(
+                trimmedTopLevelOptions.checksum(),
+                blazeInstallMD5,
+                starlarkSemanticsFingerprint,
+                evaluatingVersion,
+                nullToEmpty(options.getAnalysisCacheKeyDistinguisherForTesting()),
+                env.getUseFakeStampData(),
+                snapshotClientId)
+            : provisionalVersion;
     env.getRemoteAnalysisCachingEventListener().setClientId(clientId);
     env.getRemoteAnalysisCachingEventListener()
         .setUntrimmedConfigurationChecksum(untrimmedConfigurationChecksum);
     logger.atInfo().log(
         "Remote analysis caching SkyValue version: %s (actual evaluating version: %s)",
-        frontierNodeVersion, workspaceInfoFromDiff.getEvaluatingVersion());
+        frontierNodeVersion, evaluatingVersion);
 
     // Create various objects we need
 
-    RemoteAnalysisCachingServicesSupplier servicesSupplier =
-        env.getBlazeWorkspace().remoteAnalysisCachingServicesSupplier();
     servicesSupplier.configure(
         env.getOptions(),
         options.getMode(),
@@ -209,6 +264,17 @@ public final class RemoteAnalysisCacheFactory {
 
     // Create the return values
 
+    BlazeDirectories dirs = env.getDirectories();
+    FileDependencySerializer.PathConfig pathConfig =
+        resolvedSession.isPresent() && dirs.getWorkspace() != null
+            ? new FileDependencySerializer.PathConfig(
+                dirs.getWorkspace(),
+                dirs.getOutputBase() != null
+                    ? dirs.getOutputBase().getRelative(LabelConstants.EXTERNAL_REPOSITORY_LOCATION)
+                    : null,
+                trackedExternalSymlinks)
+            : FileDependencySerializer.PathConfig.LEGACY_UNSCOPED;
+
     var deps =
         new SkycacheDeps(
             env.getReporter(),
@@ -224,8 +290,9 @@ public final class RemoteAnalysisCacheFactory {
             env.getBlazeWorkspace().getFingerprinterForAnalysisCaching(),
             env.getSkyframeExecutor().getEvaluator().getInMemoryGraph(),
             env.getEventBus(),
-            env.getVersionGetter(),
-            commandExecutor);
+            effectiveVersionGetter,
+            commandExecutor,
+            pathConfig);
 
     ListenableFuture<AnalysisCacheInvalidator> analysisCacheInvalidator =
         createAnalysisCacheInvalidator(
@@ -312,6 +379,11 @@ public final class RemoteAnalysisCacheFactory {
             Root.fromPath(directories.getWorkspace()),
             Root.fromPath(
                 directories.isBlaze() ? directories.getBlazeExecRoot() : directories.getExecRoot()));
+    Path outputBase = directories.getOutputBase();
+    Path externalReposDir =
+        outputBase != null
+            ? outputBase.getRelative(LabelConstants.EXTERNAL_REPOSITORY_LOCATION)
+            : null;
 
     ImmutableClassToInstanceMap.Builder<Object> serializationDeps =
         ImmutableClassToInstanceMap.builder()
@@ -319,7 +391,9 @@ public final class RemoteAnalysisCacheFactory {
                 ArtifactSerializationContext.class,
                 skyframeExecutor.getSkyframeBuildView().getArtifactFactory()::getSourceArtifact)
             .put(RuleClassProvider.class, ruleClassProvider)
-            .put(RootCodecDependencies.class, new RootCodecDependencies(roots))
+            .put(
+                RootCodecDependencies.class,
+                new RootCodecDependencies(roots, externalReposDir, outputBase))
             .put(PackagePathCodecDependencies.class, skyframeExecutor::getPackagePathEntries)
             // This is needed to determine TargetData for a ConfiguredTarget during serialization.
             .put(PrerequisitePackageFunction.class, skyframeExecutor::getExistingPackage)

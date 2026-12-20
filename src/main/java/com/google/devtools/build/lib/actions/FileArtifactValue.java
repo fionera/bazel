@@ -42,6 +42,7 @@ import com.google.devtools.build.lib.vfs.FileStatusWithDigest;
 import com.google.devtools.build.lib.vfs.Path;
 import com.google.devtools.build.lib.vfs.PathFragment;
 import com.google.devtools.build.lib.vfs.Root;
+import com.google.devtools.build.lib.vfs.Root.RootCodecDependencies;
 import com.google.devtools.build.lib.vfs.Symlinks;
 import com.google.devtools.build.lib.vfs.SyscallCache;
 import com.google.devtools.build.lib.vfs.XattrProvider;
@@ -1143,6 +1144,15 @@ public abstract class FileArtifactValue implements SkyValue, FileArtifactMetadat
           return;
         }
       }
+      RootCodecDependencies rootCodecDeps = context.getDependency(RootCodecDependencies.class);
+      Path externalReposDir = rootCodecDeps != null ? rootCodecDeps.getExternalReposDir() : null;
+      if (externalReposDir != null && resolvedPath.startsWith(externalReposDir.asFragment())) {
+        PathFragment relativePath = resolvedPath.relativeTo(externalReposDir.asFragment());
+        context.serializeLeaf(relativePath, pathFragmentCodec(), codedOut);
+        codedOut.write((byte) -1);
+        context.serialize(obj.delegate, codedOut);
+        return;
+      }
       throw new SerializationException(resolvedPath + " is not under any package roots: " + roots);
     }
 
@@ -1152,12 +1162,23 @@ public abstract class FileArtifactValue implements SkyValue, FileArtifactMetadat
         throws SerializationException, IOException {
       PathFragment relativePath = context.deserializeLeaf(codedIn, pathFragmentCodec());
       int rootIndex = codedIn.readRawByte();
-      Root root =
-          context
-              .getDependency(PackagePathCodecDependencies.class)
-              .getPackageRoots()
-              .get(rootIndex);
-      PathFragment resolvedPath = root.getRelative(relativePath).asFragment();
+      PathFragment resolvedPath;
+      if (rootIndex == -1) {
+        RootCodecDependencies rootCodecDeps = context.getDependency(RootCodecDependencies.class);
+        Path externalReposDir = rootCodecDeps != null ? rootCodecDeps.getExternalReposDir() : null;
+        if (externalReposDir == null) {
+          throw new SerializationException(
+              "Missing externalReposDir in RootCodecDependencies for symlink: " + relativePath);
+        }
+        resolvedPath = externalReposDir.getRelative(relativePath).asFragment();
+      } else {
+        Root root =
+            context
+                .getDependency(PackagePathCodecDependencies.class)
+                .getPackageRoots()
+                .get(rootIndex);
+        resolvedPath = root.getRelative(relativePath).asFragment();
+      }
 
       Builder builder = new Builder(resolvedPath);
       context.deserialize(codedIn, builder, Builder::setDelegate);

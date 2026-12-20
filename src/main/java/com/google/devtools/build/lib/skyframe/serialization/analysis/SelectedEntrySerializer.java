@@ -311,6 +311,41 @@ final class SelectedEntrySerializer {
       boolean emitUploadedEvents,
       FileOpNodeMemoizingLookup fileOpNodes)
       throws InterruptedException {
+    return uploadSelection(
+        graph,
+        versionGetter,
+        codecs,
+        frontierVersion,
+        selection,
+        directoryBindings,
+        fingerprintValueService,
+        fileInvalidationWriter,
+        shouldDiscardMemory,
+        eventBus,
+        profileCollector,
+        serializationStats,
+        emitUploadedEvents,
+        fileOpNodes,
+        FileDependencySerializer.PathConfig.LEGACY_UNSCOPED);
+  }
+
+  static ListenableFuture<ImmutableList<Throwable>> uploadSelection(
+      InMemoryGraph graph,
+      LongVersionGetter versionGetter,
+      ObjectCodecs codecs,
+      FrontierNodeVersion frontierVersion,
+      ImmutableSet<SkyKey> selection,
+      ImmutableMap<SkyKey, GenAqueryDirectoryInfo> directoryBindings,
+      FingerprintValueService fingerprintValueService,
+      KeyValueWriter fileInvalidationWriter,
+      boolean shouldDiscardMemory,
+      EventBus eventBus,
+      ProfileCollector profileCollector,
+      SerializationStats serializationStats,
+      boolean emitUploadedEvents,
+      FileOpNodeMemoizingLookup fileOpNodes,
+      FileDependencySerializer.PathConfig pathConfig)
+      throws InterruptedException {
     ImmutableMap<PackageIdentifier, AtomicInteger> packageRefcounts = null;
     if (shouldDiscardMemory) {
       var tempRefcounts = new ConcurrentHashMap<PackageIdentifier, AtomicInteger>();
@@ -357,7 +392,8 @@ final class SelectedEntrySerializer {
             fingerprintValueService.getExecutor(),
             profileCollector,
             dense.leafIds(),
-            /* releaseBitmaps= */ true);
+            /* releaseBitmaps= */ true,
+            pathConfig);
     var writeStatuses = new SerializationStatus(fileDependencySerializer.getCounters());
     var serializer =
         new SelectedEntrySerializer(

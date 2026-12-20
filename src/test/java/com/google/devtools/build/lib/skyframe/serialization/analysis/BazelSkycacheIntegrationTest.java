@@ -808,4 +808,28 @@ public final class BazelSkycacheIntegrationTest extends SkycacheIntegrationTestB
             WorkspaceStatusValue.STABLE_ACTION_LOOKUP_DATA,
             WorkspaceStatusValue.VOLATILE_ACTION_LOOKUP_DATA);
   }
+
+  @Test
+  public void skycacheAnalysisOnly_uploadAndDownloadSucceeds() throws Exception {
+    write("ao/BUILD", "genrule(name = 'one', outs = ['one.txt'], cmd = 'echo hi > $@')");
+    addOptions("--experimental_skycache_analysis_only=true");
+    assertUploadSuccess("//ao:one");
+
+    // Verify analysis keys were serialized and execution keys (ActionLookupData) were skipped.
+    var serializedKeys =
+        getCommandEnvironment().getRemoteAnalysisCachingEventListener().getSerializedKeys();
+    assertThat(filterKeys(serializedKeys, ConfiguredTargetKey.class)).isNotEmpty();
+    assertThat(filterKeys(serializedKeys, ActionLookupData.class)).isEmpty();
+
+    // Clean Skyframe and download analysis-only cache entries + execute locally.
+    getSkyframeExecutor().resetEvaluator();
+    assertDownloadSuccess("//ao:one");
+    assertThat(
+            getCommandEnvironment().getRemoteAnalysisCachingEventListener().getCacheHits().stream()
+                .filter(k -> k instanceof ConfiguredTargetKey)
+                .map(k -> ((ConfiguredTargetKey) k).getLabel()))
+        .contains(parseCanonicalUnchecked("//ao:one"));
+    assertThat(readContentAsLatin1String(getArtifacts("//ao:one").iterator().next()).trim())
+        .isEqualTo("hi");
+  }
 }

@@ -128,7 +128,11 @@ public final class FrontierSerializer {
     var profileCollector = profilePath.isEmpty() ? null : new ProfileCollector();
     var serializationStats = new SelectedEntrySerializer.SerializationStats();
 
-    requireNonNull(versionGetter, "missing versionGetter");
+    LongVersionGetter effectiveVersionGetter =
+        writerDeps.getVersionGetterOverride() != null
+            ? writerDeps.getVersionGetterOverride()
+            : versionGetter;
+    requireNonNull(effectiveVersionGetter, "missing versionGetter");
 
     var directoryBindings = GenAqueryDirectoryInfo.capture(graph, selectedKeys);
     boolean shouldDiscardMemory = !keepStateAfterBuild;
@@ -163,7 +167,7 @@ public final class FrontierSerializer {
     ListenableFuture<ImmutableList<Throwable>> writeStatus =
         SelectedEntrySerializer.uploadSelection(
             graph,
-            versionGetter,
+            effectiveVersionGetter,
             codecs,
             frontierVersion,
             selectedKeys,
@@ -175,7 +179,8 @@ public final class FrontierSerializer {
             profileCollector,
             serializationStats,
             writerDeps.getEmitUploadedEvents(),
-            requireNonNull(writerDeps.getFileOpNodes()));
+            requireNonNull(writerDeps.getFileOpNodes()),
+            writerDeps.getFileDependencyPathConfig());
 
     try {
       // Waits for the write to complete uninterruptibly. This avoids returning to the caller

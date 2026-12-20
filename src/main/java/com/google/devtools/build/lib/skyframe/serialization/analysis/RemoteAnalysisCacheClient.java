@@ -59,6 +59,14 @@ public interface RemoteAnalysisCacheClient {
   /** Looks up an entry in the remote analysis cache based on a serialized key. */
   ListenableFuture<LookupResult> lookup(ByteString key);
 
+  /**
+   * Optional capability interface for clients that support checking key validity without
+   * transferring full serialized value bytes (used by {@link AnalysisCacheInvalidator}).
+   */
+  interface ValidityCheckingClient extends RemoteAnalysisCacheClient {
+    ListenableFuture<Boolean> isKeyValid(ByteString key);
+  }
+
   /** Returns the usage statistics. */
   Stats getStats();
 

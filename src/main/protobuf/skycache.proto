@@ -1,0 +1,145 @@
+// Copyright 2026 The Bazel Authors. All rights reserved.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//    http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+syntax = "proto3";
+
+package langdock.skycache.v1;
+
+option java_package = "com.google.devtools.build.lib.skycache.proto";
+option java_multiple_files = true;
+option go_package = "github.com/langdock/langdock/infra/apps/buildbarn/proto/skycache/v1;skycachev1";
+
+service SkycacheValueService {
+  rpc BatchGet(BatchGetRequest) returns (BatchGetResponse);
+  rpc BatchPut(BatchPutRequest) returns (BatchPutResponse);
+}
+
+service AnalysisCacheService {
+  rpc CreateReaderSession(CreateReaderSessionRequest) returns (CreateReaderSessionResponse);
+  rpc ResolveUploadVersion(ResolveUploadVersionRequest) returns (ResolveUploadVersionResponse);
+  rpc Lookup(LookupRequest) returns (LookupResponse);
+  rpc LookupTopLevelTargets(LookupTopLevelTargetsRequest) returns (LookupTopLevelTargetsResponse);
+  rpc AddTopLevelTargets(AddTopLevelTargetsRequest) returns (AddTopLevelTargetsResponse);
+}
+
+message KeyValueEntry {
+  bytes key = 1;
+  bytes value = 2;
+}
+
+message BatchGetRequest {
+  string instance_name = 1;
+  repeated bytes keys = 2;
+}
+
+message BatchGetResponse {
+  repeated KeyValueEntry entries = 1;
+}
+
+message BatchPutRequest {
+  string instance_name = 1;
+  repeated KeyValueEntry entries = 2;
+}
+
+message BatchPutResponse {
+  int64 stored = 1;
+}
+
+message CreateReaderSessionRequest {
+  string instance_name = 1;
+  repeated string candidate_base_commits = 2;
+  string bazel_version = 3;
+  string config_hash = 4;
+  bool use_fake_stamp_data = 5;
+  repeated string client_changed_paths = 6;
+  bool treat_everything_as_modified = 7;
+  string workspace_id = 8;
+  string bundles_commit_sha = 9;
+}
+
+message CreateReaderSessionResponse {
+  string selected_base_commit = 1;
+  int64 evaluating_version = 2;
+  string session_id = 3;
+  int32 snapshot_version = 4;
+  bool base_has_cached_data = 5;
+}
+
+message CommitChangedFiles {
+  string commit_sha = 1;
+  string parent_commit_sha = 2;
+  repeated string changed_paths = 3;
+  repeated string changed_dirs = 4;
+  string bundles_commit_sha = 5;
+}
+
+message ResolveUploadVersionRequest {
+  string instance_name = 1;
+  string head_commit_sha = 2;
+  repeated CommitChangedFiles commits = 3;
+  repeated string lookup_commit_shas = 4;
+}
+
+message ResolveUploadVersionResponse {
+  int64 head_evaluating_version = 1;
+  map<string, int64> commit_versions = 2;
+}
+
+message LookupRequest {
+  string instance_name = 1;
+  string session_id = 2;
+  repeated bytes keys = 3;
+  bool existence_only = 4;
+}
+
+message LookupEntry {
+  bytes key = 1;
+  bytes value = 2;
+  bytes invalidation_fingerprint = 3;
+  bool hit = 4;
+  int32 miss_reason = 5;
+}
+
+message LookupResponse {
+  repeated LookupEntry entries = 1;
+}
+
+message LookupTopLevelTargetsRequest {
+  string instance_name = 1;
+  int64 evaluating_version = 2;
+  string configuration_hash = 3;
+  bool use_fake_stamp_data = 4;
+  string bazel_version = 5;
+  repeated string targets = 6;
+}
+
+message LookupTopLevelTargetsResponse {
+  int32 status = 1;
+  string status_message = 2;
+}
+
+message AddTopLevelTargetsRequest {
+  string instance_name = 1;
+  string invocation_id = 2;
+  int64 evaluating_version = 3;
+  string commit_sha = 4;
+  string configuration_hash = 5;
+  bool use_fake_stamp_data = 6;
+  string bazel_version = 7;
+  repeated string targets = 8;
+  repeated string config_flags = 9;
+}
+
+message AddTopLevelTargetsResponse {
+  bool success = 1;
+}

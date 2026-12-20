@@ -23,6 +23,7 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableMultiset;
 import com.google.devtools.build.lib.actions.FileValue;
@@ -48,7 +49,10 @@ import com.google.devtools.build.lib.skyframe.serialization.analysis.Invalidatio
 import com.google.devtools.build.lib.skyframe.serialization.analysis.InvalidationDataInfoOrFuture.NodeInvalidationDataInfo;
 import com.google.devtools.build.lib.versioning.LongVersionGetter;
 import com.google.devtools.build.lib.vfs.DigestHashFunction;
+import com.google.devtools.build.lib.skyframe.serialization.analysis.InvalidationDataInfoOrFuture.FileDataInfo;
+import com.google.devtools.build.lib.skyframe.serialization.analysis.InvalidationDataInfoOrFuture.FileInvalidationDataInfo;
 import com.google.devtools.build.lib.vfs.FileSystem;
+import com.google.devtools.build.lib.vfs.Path;
 import com.google.devtools.build.lib.vfs.PathFragment;
 import com.google.devtools.build.lib.vfs.Root;
 import com.google.devtools.build.lib.vfs.RootedPath;
@@ -952,5 +956,139 @@ public final class FileDependencySerializerTest {
         assertThrows(ExecutionException.class, () -> ((FutureFileDataInfo) result).get());
     assertThat(thrown).hasCauseThat().isInstanceOf(IllegalArgumentException.class);
     assertThat(thrown).hasCauseThat().hasMessageThat().contains("symlink link above root");
+  }
+
+  @Test
+  public void pathConfig_namespacesExternalRepoSeparatelyFromMainRepo() throws Exception {
+    FileSystem fs = root.getFileSystem();
+    Path wsPath = fs.getPath("/ws");
+    Path extReposDir = fs.getPath("/out/external");
+    Path extRepoPath = extReposDir.getRelative("rules_go+");
+    wsPath.createDirectoryAndParents();
+    extRepoPath.createDirectoryAndParents();
+
+    Root wsRoot = Root.fromPath(wsPath);
+    Root extRoot = Root.fromPath(extRepoPath);
+
+    var scopedSerializer =
+        new FileDependencySerializer(
+            versionGetter,
+            graph,
+            writer,
+            new SafeExecutorOwner(forkJoinPool),
+            /* profileCollector= */ null,
+            LeafIdAssignment.lazy(),
+            /* releaseBitmaps= */ false,
+            new FileDependencySerializer.PathConfig(wsPath, extReposDir, ImmutableSet.of()));
+
+    when(writer.put(any(), any())).thenReturn(WriteStatuses.immediateWriteStatus());
+
+    RootedPath mainBuild = RootedPath.toRootedPath(wsRoot, PathFragment.create("BUILD.bazel"));
+    FileKey mainKey = FileKey.create(mainBuild);
+    InMemoryNodeEntry mainEntry = mock(InMemoryNodeEntry.class);
+    FileValue mainVal = mock(FileValue.class);
+    when(mainVal.isSymlink()).thenReturn(false);
+    when(mainVal.realRootedPath(mainBuild)).thenReturn(mainBuild);
+    when(mainVal.exists()).thenReturn(true);
+    when(mainVal.isDirectory()).thenReturn(false);
+    when(mainEntry.getValue()).thenReturn(mainVal);
+    when(graph.getIfPresent(mainKey)).thenReturn(mainEntry);
+    when(versionGetter.getFilePathOrSymlinkVersion(mainBuild.asPath())).thenReturn(1L);
+
+    RootedPath extBuild = RootedPath.toRootedPath(extRoot, PathFragment.create("BUILD.bazel"));
+    FileKey extKey = FileKey.create(extBuild);
+    InMemoryNodeEntry extEntry = mock(InMemoryNodeEntry.class);
+    FileValue extVal = mock(FileValue.class);
+    when(extVal.isSymlink()).thenReturn(false);
+    when(extVal.realRootedPath(extBuild)).thenReturn(extBuild);
+    when(extVal.exists()).thenReturn(true);
+    when(extVal.isDirectory()).thenReturn(false);
+    when(extEntry.getValue()).thenReturn(extVal);
+    when(graph.getIfPresent(extKey)).thenReturn(extEntry);
+    when(versionGetter.getFilePathOrSymlinkVersion(extBuild.asPath())).thenReturn(1L);
+    when(versionGetter.getFilePathOrSymlinkVersion(extRepoPath)).thenReturn(LongVersionGetter.MINIMAL);
+
+    FileDataInfo mainInfo = ((FutureFileDataInfo) scopedSerializer.registerDependency(mainKey)).get();
+    FileDataInfo extInfo = ((FutureFileDataInfo) scopedSerializer.registerDependency(extKey)).get();
+
+    assertThat(((FileInvalidationDataInfo) mainInfo).cacheKey()).isEqualTo("AQ:BUILD.bazel");
+    assertThat(((FileInvalidationDataInfo) extInfo).cacheKey())
+        .isEqualTo("AQ:external/rules_go+/BUILD.bazel");
+  }
+
+  @Test
+  public void pathConfig_tracksConfiguredExternalSymlinkAndFailsClosedOnUntracked()
+      throws Exception {
+    FileSystem fs = root.getFileSystem();
+    Path wsPath = fs.getPath("/ws");
+    Path extReposDir = fs.getPath("/out/external");
+    wsPath.createDirectoryAndParents();
+    extReposDir.createDirectoryAndParents();
+    Root wsRoot = Root.fromPath(wsPath);
+
+    var scopedSerializer =
+        new FileDependencySerializer(
+            versionGetter,
+            graph,
+            writer,
+            new SafeExecutorOwner(forkJoinPool),
+            /* profileCollector= */ null,
+            LeafIdAssignment.lazy(),
+            /* releaseBitmaps= */ false,
+            new FileDependencySerializer.PathConfig(
+                wsPath, extReposDir, ImmutableSet.of(PathFragment.create("packages/bundles"))));
+
+    when(writer.put(any(), any())).thenReturn(WriteStatuses.immediateWriteStatus());
+
+    // Parent dir `packages`
+    RootedPath pkgDir = RootedPath.toRootedPath(wsRoot, PathFragment.create("packages"));
+    FileKey pkgDirKey = FileKey.create(pkgDir);
+    InMemoryNodeEntry pkgDirEntry = mock(InMemoryNodeEntry.class);
+    FileValue pkgDirVal = mock(FileValue.class);
+    when(pkgDirVal.isSymlink()).thenReturn(false);
+    when(pkgDirVal.realRootedPath(pkgDir)).thenReturn(pkgDir);
+    when(pkgDirVal.exists()).thenReturn(true);
+    when(pkgDirVal.isDirectory()).thenReturn(true);
+    when(pkgDirEntry.getValue()).thenReturn(pkgDirVal);
+    when(graph.getIfPresent(pkgDirKey)).thenReturn(pkgDirEntry);
+
+    // Tracked escaping symlink: packages/bundles -> ../../langdock-bundles
+    RootedPath trackedLink =
+        RootedPath.toRootedPath(wsRoot, PathFragment.create("packages/bundles"));
+    FileKey trackedKey = FileKey.create(trackedLink);
+    InMemoryNodeEntry trackedEntry = mock(InMemoryNodeEntry.class);
+    FileValue trackedVal = mock(FileValue.class);
+    when(trackedVal.isSymlink()).thenReturn(true);
+    when(trackedVal.getUnresolvedLinkTarget()).thenReturn(PathFragment.create("../../langdock-bundles"));
+    when(trackedVal.realRootedPath(trackedLink)).thenReturn(trackedLink);
+    when(trackedVal.exists()).thenReturn(true);
+    when(trackedVal.isDirectory()).thenReturn(false);
+    when(trackedEntry.getValue()).thenReturn(trackedVal);
+    when(graph.getIfPresent(trackedKey)).thenReturn(trackedEntry);
+    when(versionGetter.getFilePathOrSymlinkVersion(trackedLink.asPath())).thenReturn(3L);
+
+    // Untracked escaping symlink: packages/untracked -> ../../secret
+    RootedPath untrackedLink =
+        RootedPath.toRootedPath(wsRoot, PathFragment.create("packages/untracked"));
+    FileKey untrackedKey = FileKey.create(untrackedLink);
+    InMemoryNodeEntry untrackedEntry = mock(InMemoryNodeEntry.class);
+    FileValue untrackedVal = mock(FileValue.class);
+    when(untrackedVal.isSymlink()).thenReturn(true);
+    when(untrackedVal.getUnresolvedLinkTarget()).thenReturn(PathFragment.create("../../secret"));
+    when(untrackedVal.realRootedPath(untrackedLink)).thenReturn(untrackedLink);
+    when(untrackedVal.exists()).thenReturn(true);
+    when(untrackedVal.isDirectory()).thenReturn(false);
+    when(untrackedEntry.getValue()).thenReturn(untrackedVal);
+    when(graph.getIfPresent(untrackedKey)).thenReturn(untrackedEntry);
+    when(versionGetter.getFilePathOrSymlinkVersion(untrackedLink.asPath())).thenReturn(3L);
+
+    FileDataInfo trackedInfo =
+        ((FutureFileDataInfo) scopedSerializer.registerDependency(trackedKey)).get();
+    FileDataInfo untrackedInfo =
+        ((FutureFileDataInfo) scopedSerializer.registerDependency(untrackedKey)).get();
+
+    assertThat(((FileInvalidationDataInfo) trackedInfo).cacheKey()).isEqualTo("Aw:packages/bundles");
+    assertThat(((FileInvalidationDataInfo) untrackedInfo).cacheKey())
+        .isEqualTo("Aw:__UNTRACKED_EXTERNAL_SYMLINK__");
   }
 }

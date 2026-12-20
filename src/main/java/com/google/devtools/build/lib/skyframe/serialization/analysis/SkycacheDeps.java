@@ -82,7 +82,8 @@ public class SkycacheDeps implements SkycacheWriterDepsProvider, SkycacheReaderD
 
   private final InMemoryGraph graph;
   private final EventBus eventBus;
-  private final LongVersionGetter versionGetter;
+  @Nullable private final LongVersionGetter versionGetter;
+  private final FileDependencySerializer.PathConfig pathConfig;
 
   private final AtomicBoolean bailedOut = new AtomicBoolean();
   private final AtomicBoolean sawCacheHit = new AtomicBoolean();
@@ -106,8 +107,44 @@ public class SkycacheDeps implements SkycacheWriterDepsProvider, SkycacheReaderD
       Fingerprinter fingerprinterForAnalysisCaching,
       InMemoryGraph graph,
       EventBus eventBus,
-      LongVersionGetter versionGetter,
+      @Nullable LongVersionGetter versionGetter,
       SafeExecutor commandExecutor) {
+    this(
+        eventHandler,
+        mode,
+        bailOutOnMissingFingerprint,
+        servicesSupplier,
+        listener,
+        objectCodecs,
+        frontierNodeVersion,
+        serializedFrontierProfile,
+        skycacheAnalysisOnly,
+        emitUploadedEvents,
+        fingerprinterForAnalysisCaching,
+        graph,
+        eventBus,
+        versionGetter,
+        commandExecutor,
+        FileDependencySerializer.PathConfig.LEGACY_UNSCOPED);
+  }
+
+  SkycacheDeps(
+      ExtendedEventHandler eventHandler,
+      RemoteAnalysisCacheMode mode,
+      boolean bailOutOnMissingFingerprint,
+      RemoteAnalysisCachingServicesSupplier servicesSupplier,
+      RemoteAnalysisCachingEventListener listener,
+      ListenableFuture<ObjectCodecs> objectCodecs,
+      FrontierNodeVersion frontierNodeVersion,
+      String serializedFrontierProfile,
+      boolean skycacheAnalysisOnly,
+      boolean emitUploadedEvents,
+      Fingerprinter fingerprinterForAnalysisCaching,
+      InMemoryGraph graph,
+      EventBus eventBus,
+      @Nullable LongVersionGetter versionGetter,
+      SafeExecutor commandExecutor,
+      FileDependencySerializer.PathConfig pathConfig) {
     this.mode = mode;
     this.bailOutOnMissingFingerprint = bailOutOnMissingFingerprint;
     this.skycacheAnalysisOnly = skycacheAnalysisOnly;
@@ -143,6 +180,7 @@ public class SkycacheDeps implements SkycacheWriterDepsProvider, SkycacheReaderD
     this.graph = graph;
     this.eventBus = eventBus;
     this.versionGetter = versionGetter;
+    this.pathConfig = pathConfig;
   }
 
   private SkycacheDeps() {
@@ -164,6 +202,7 @@ public class SkycacheDeps implements SkycacheWriterDepsProvider, SkycacheReaderD
     this.graph = null;
     this.eventBus = null;
     this.versionGetter = null;
+    this.pathConfig = FileDependencySerializer.PathConfig.LEGACY_UNSCOPED;
   }
 
   static <T> T resolveWithTimeout(Future<? extends T> future, String what)
@@ -319,7 +358,9 @@ public class SkycacheDeps implements SkycacheWriterDepsProvider, SkycacheReaderD
                 eventBus,
                 versionGetter,
                 emitUploadedEvents,
-                fileOp);
+                fileOp,
+                skycacheAnalysisOnly,
+                pathConfig);
       }
       return skycacheUploadClient;
     }
@@ -406,6 +447,19 @@ public class SkycacheDeps implements SkycacheWriterDepsProvider, SkycacheReaderD
   public boolean getEmitUploadedEvents() {
     checkEnabled();
     return emitUploadedEvents;
+  }
+
+  @Override
+  public FileDependencySerializer.PathConfig getFileDependencyPathConfig() {
+    checkEnabled();
+    return pathConfig;
+  }
+
+  @Override
+  @Nullable
+  public LongVersionGetter getVersionGetterOverride() {
+    checkEnabled();
+    return versionGetter;
   }
 
   /**
